@@ -92,6 +92,14 @@ Panel {
     return key !== "" ? strings.t(key) : raw
   }
 
+  readonly property string missingInstallCommand: {
+    var pkgs = []
+    if (!forti.nmcliInstalled) pkgs.push("networkmanager")
+    if (!forti.openfortivpnInstalled) pkgs.push("openfortivpn")
+    if (!forti.pluginInstalled) pkgs.push("networkmanager-fortisslvpn")
+    return pkgs.length > 0 ? ("yay -S --needed " + pkgs.join(" ")) : ""
+  }
+
   function selectedProfile() {
     if (!profiles || profiles.length === 0) return null
     var idx = Math.max(0, Math.min(profileIndex, profiles.length - 1))
@@ -461,6 +469,30 @@ Panel {
               font.family: root.fontFamily
               font.pixelSize: root.styleFont.bodySmall
               wrapMode: Text.WordWrap
+            }
+
+            BorderSurface {
+              visible: root.missingInstallCommand !== ""
+              width: parent.width
+              radius: Style.cornerRadius
+              color: Style.normalFillFor(root.foreground)
+              borderSpec: Border.flat(root.foreground, Style.normalBorderWidth)
+              implicitHeight: missingCmdText.implicitHeight + Style.space(14)
+
+              Text {
+                id: missingCmdText
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(10)
+                anchors.rightMargin: Style.space(10)
+                textFormat: Text.PlainText
+                text: root.missingInstallCommand
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: root.styleFont.caption
+                wrapMode: Text.WrapAnywhere
+              }
             }
           }
 
