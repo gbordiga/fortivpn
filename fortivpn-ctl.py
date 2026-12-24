@@ -12,6 +12,7 @@ disk files, or CLI argv.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.client
 import http.server
@@ -529,6 +530,59 @@ def probe_cert(payload):
     }
 
 
+def compute_pin_sha256(der):
+    """Compute OpenConnect `pin-sha256:<base64(SHA-256(SPKI))>` from a DER cert."""
+    openssl_bin = find_binary(OPENSSL, "openssl")
+    if not openssl_bin or not der:
+        return ""
+    try:
+        p1 = subprocess.run(
+            [openssl_bin, "x509", "-inform", "DER", "-pubkey", "-noout"],
+            input=der,
+            capture_output=True,
+            timeout=4,
+        )
+        if p1.returncode != 0 or not p1.stdout:
+            return ""
+        p2 = subprocess.run(
+            [openssl_bin, "pkey", "-pubin", "-outform", "DER"],
+            input=p1.stdout,
+            capture_output=True,
+            timeout=4,
+        )
+        if p2.returncode != 0 or not p2.stdout:
+            return ""
+        return "pin-sha256:" + base64.b64encode(hashlib.sha256(p2.stdout).digest()).decode("ascii")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def probe_verified_pin(gateway, trusted_cert):
+    """Connect to gateway, verify DER SHA-256 equals trusted_cert, return pin-sha256."""
+    host, port = split_gateway(gateway)
+    if not host:
+        raise ValueError("Invalid gateway address")
+    pinned = str(trusted_cert or "").strip().lower()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        with socket.create_connection((host, int(port)), timeout=PROBE_TIMEOUT) as raw_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
+                der = tls_sock.getpeercert(binary_form=True)
+    except OSError as exc:
+        raise ValueError("Could not inspect the server certificate") from exc
+    if not der:
+        raise ValueError("Could not inspect the server certificate")
+    digest = hashlib.sha256(der).hexdigest().lower()
+    if digest != pinned:
+        raise ValueError("Server certificate does not match pinned SHA-256")
+    pin = compute_pin_sha256(der)
+    if not pin:
+        raise ValueError("Could not inspect the server certificate")
+    return pin
+
+
 def kill_and_reap(pid):
     try:
         os.kill(pid, signal.SIGTERM)
@@ -615,7 +669,12 @@ def activate_openconnect_with_cookie(uuid, gateway, cookie_pair, gwcert, scrub_v
     for val in (cookie_pair, *scrub_values):
         if val:
             raw_err = raw_err.replace(val, "")
-    last_line = raw_err.strip().splitlines()[-1] if raw_err.strip() else "Login failed"
+    err_lines = [
+        ln.strip()
+        for ln in raw_err.splitlines()
+        if ln.strip() and not ln.strip().lower().startswith("hint:")
+    ]
+    last_line = err_lines[-1] if err_lines else "Login failed"
     emit({"event": "done", "ok": False, "message": clip(last_line, 200) or "Login failed"})
     return 2
 
@@ -685,6 +744,9 @@ def fetch_saml_cookie(gateway, session_id, trusted_cert=""):
                 digest = hashlib.sha256(der).hexdigest().lower()
                 if pinned and digest != pinned:
                     raise ValueError("Server certificate does not match pinned SHA-256")
+                pin_sha256 = compute_pin_sha256(der)
+                if not pin_sha256:
+                    raise ValueError("Server certificate could not be verified")
                 path = f"/remote/saml/auth_id?id={urllib.parse.quote(sid, safe='')}"
                 req = (
                     f"GET {path} HTTP/1.1\r\n"
@@ -708,7 +770,7 @@ def fetch_saml_cookie(gateway, session_id, trusted_cert=""):
             continue
         cname, cval = token.split("=", 1)
         if cname.strip() == "SVPNCOOKIE" and cval.strip():
-            return f"SVPNCOOKIE={cval.strip()}", digest
+            return f"SVPNCOOKIE={cval.strip()}", pin_sha256
     raise ValueError("Browser SSO sign-in did not return a VPN session cookie")
 
 
@@ -815,7 +877,7 @@ def connect_saml_session(existing):
     session_id = captured["id"]
     emit({"event": "status", "message": "Connecting"})
     try:
-        cookie_pair, verified_sha256 = fetch_saml_cookie(
+        cookie_pair, pin_sha256 = fetch_saml_cookie(
             existing.get("gateway", ""),
             session_id,
             existing.get("trustedCert", ""),
@@ -828,7 +890,7 @@ def connect_saml_session(existing):
         existing["uuid"],
         f"{host}:{port}",
         cookie_pair,
-        f"sha256:{verified_sha256}",
+        pin_sha256,
         scrub_values=(session_id,),
     )
 
@@ -851,8 +913,14 @@ def connect_password_session(existing):
         cmd.extend(["--user", username])
     if realm:
         cmd.extend(["--authgroup", realm])
+    pinned_spki = ""
     if trusted_cert and SAFE_SHA256.match(trusted_cert):
-        cmd.append(f"--servercert=sha256:{trusted_cert}")
+        try:
+            pinned_spki = probe_verified_pin(existing.get("gateway", ""), trusted_cert)
+        except ValueError as exc:
+            emit({"event": "done", "ok": False, "message": clip(str(exc), 200)})
+            return 2
+        cmd.append(f"--servercert={pinned_spki}")
     cmd.append(f"https://{host}:{port}")
 
     pid, fd = pty.fork()
@@ -953,7 +1021,7 @@ def connect_password_session(existing):
     exit_ok = status is not None and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
     parsed = parse_openconnect_auth_output(text)
     cookie_val = parsed.get("COOKIE", "")
-    fingerprint = parsed.get("FINGERPRINT", "") or (f"sha256:{trusted_cert}" if trusted_cert else "")
+    fingerprint = parsed.get("FINGERPRINT", "") or pinned_spki
     if exit_ok and cookie_val:
         cookie_pair = cookie_val if cookie_val.startswith("SVPNCOOKIE=") else f"SVPNCOOKIE={cookie_val}"
         return activate_openconnect_with_cookie(
