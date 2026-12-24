@@ -775,26 +775,15 @@ Panel {
               Keys.onEscapePressed: root.dismissForm()
             }
 
-            Row {
+            Button {
               width: parent.width
-              spacing: Style.space(8)
-
-              Button {
-                text: forti.probing ? strings.t("form.probing") : strings.t("form.probe")
-                enabled: !forti.probing && root.formGateway.trim() !== ""
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: forti.probeCert(root.formGateway)
-              }
-
-              Button {
-                visible: forti.probedSha256 !== ""
-                text: strings.t("form.useCert")
-                selected: true
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: root.formTrustedCert = forti.probedSha256
-              }
+              bordered: true
+              iconText: "󱆈"
+              text: forti.probing ? strings.t("form.probing") : strings.t("form.probe")
+              enabled: !forti.probing && root.formGateway.trim() !== ""
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: forti.probeCert(root.formGateway)
             }
 
             BorderSurface {
@@ -803,7 +792,7 @@ Panel {
               radius: Style.cornerRadius
               color: Style.normalFillFor(root.foreground)
               borderSpec: Border.flat(root.foreground, Style.normalBorderWidth)
-              implicitHeight: probeCol.implicitHeight + Style.space(14)
+              implicitHeight: probeCol.implicitHeight + Style.space(18)
 
               Column {
                 id: probeCol
@@ -812,12 +801,48 @@ Panel {
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.leftMargin: Style.space(10)
                 anchors.rightMargin: Style.space(10)
-                spacing: Style.space(4)
+                spacing: Style.space(6)
+
+                Row {
+                  width: parent.width
+                  spacing: Style.space(6)
+
+                  Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    textFormat: Text.PlainText
+                    text: "󱆈"
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: root.styleFont.body
+                  }
+
+                  Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width - Style.space(24)
+                    textFormat: Text.PlainText
+                    text: strings.t("probe.title")
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: root.styleFont.bodySmall
+                    font.bold: true
+                    elide: Text.ElideRight
+                  }
+                }
 
                 InfoPair { label: strings.t("probe.sha256"); value: Model.shortFingerprint(forti.probedSha256) }
                 InfoPair { visible: forti.probedSubject !== ""; label: strings.t("probe.subject"); value: forti.probedSubject }
                 InfoPair { visible: forti.probedIssuer !== ""; label: strings.t("probe.issuer"); value: forti.probedIssuer }
                 InfoPair { visible: forti.probedNotAfter !== ""; label: strings.t("probe.expires"); value: forti.probedNotAfter }
+
+                Button {
+                  width: parent.width
+                  iconText: "󰄬"
+                  text: strings.t("form.useCert")
+                  selected: true
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  onClicked: root.formTrustedCert = forti.probedSha256
+                }
               }
             }
 
