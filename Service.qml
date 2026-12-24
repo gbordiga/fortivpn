@@ -21,6 +21,7 @@ Item {
   property string virtualIp: ""
   property string virtualIp6: ""
   property string dns: ""
+  property string dnsSuffix: ""
   property string routes: ""
   property int connectedSeconds: 0
   property real sentBytes: 0
@@ -99,6 +100,13 @@ Item {
     probedNotAfter = ""
   }
 
+  function cancelProbe() {
+    probeWatchdog.stop()
+    if (probeProcess.running) probeProcess.running = false
+    probing = false
+    clearProbe()
+  }
+
   function refresh() {
     if (statusProcess.running) return
     _statusOutput = ""
@@ -135,6 +143,7 @@ Item {
     virtualIp = Model.plainText(parsed.virtualIp, 64)
     virtualIp6 = Model.plainText(parsed.virtualIp6, 80)
     dns = Model.plainText(parsed.dns, 128)
+    dnsSuffix = Model.plainText(parsed.dnsSuffix, 128)
     routes = Model.plainText(parsed.routes, 200)
     connectedSeconds = Math.max(0, parseInt(String(parsed.connectedSeconds || 0), 10) || 0)
     sentBytes = Math.max(0, Number(parsed.sentBytes || 0) || 0)
@@ -151,7 +160,7 @@ Item {
   }
 
   function connectProfile(name) {
-    if (!installed || loginProcess.running || actionProcess.running) return
+    if (!installed || connecting || loginProcess.running || actionProcess.running) return
     if (!safeName(name)) {
       showActionError("Unsafe connection name")
       return
@@ -338,6 +347,7 @@ Item {
     probeProcess.stdinEnabled = true
     probeProcess.command = helperCommand(["probe-cert"])
     probeProcess.running = true
+    probeWatchdog.restart()
   }
 
   Timer {
@@ -404,6 +414,20 @@ Item {
       root.saving = false
       root.showActionError("Saving the connection timed out")
       root.saveFinished(false, root._saveKind)
+    }
+  }
+
+  Timer {
+    id: probeWatchdog
+    interval: 12000
+    repeat: false
+    onTriggered: {
+      if (!probeProcess.running) return
+      probeProcess.running = false
+      root.probing = false
+      root.clearProbe()
+      root.showActionError("Could not inspect the server certificate")
+      root.probeFinished(false)
     }
   }
 
@@ -495,6 +519,7 @@ Item {
       stdinEnabled = false
     }
     onExited: function(exitCode) {
+      probeWatchdog.stop()
       root.probing = false
       var stdout = String(probeStdout.text || root._probeOutput || "")
       var parsed = null

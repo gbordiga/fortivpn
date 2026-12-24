@@ -14,12 +14,18 @@ Panel {
 
   readonly property var loadedPanel: panel.loadedContent
   readonly property var panelFlick: loadedPanel ? loadedPanel.panelFlick : null
+  readonly property var profileColumn: loadedPanel ? loadedPanel.profileColumn : null
+  readonly property var addButton: loadedPanel ? loadedPanel.addButton : null
+  readonly property var formError: loadedPanel ? loadedPanel.formError : null
 
   // Look-tool overrides: `omarchy agent look plugin ... --set preview=true --set previewActive=true`
   property bool preview: false
   property bool previewActive: false
 
+  property string focusSection: "header"
   property int profileIndex: 0
+  property string actionFocus: "edit"
+  property bool cursorActive: false
   property bool formOpen: false
   property bool detailsOpen: false
   property string formMode: "add"
@@ -36,16 +42,18 @@ Panel {
   readonly property bool active: preview ? previewActive : forti.active
   readonly property bool busy: preview ? false : forti.busy
   readonly property bool loginActive: preview ? false : forti.loginActive
+  readonly property bool changesLocked: preview ? previewActive : forti.connected
   readonly property string connection: preview ? (previewActive ? "office" : "") : forti.connection
   readonly property string gateway: preview ? (previewActive ? "vpn.example.test:443" : "") : forti.gateway
-  readonly property string device: preview ? (previewActive ? "ppp0" : "") : forti.device
+  readonly property string device: preview ? (previewActive ? "vpn0" : "") : forti.device
   readonly property string virtualIp: preview ? (previewActive ? "10.8.0.12" : "") : forti.virtualIp
   readonly property string virtualIp6: preview ? "" : forti.virtualIp6
   readonly property string dns: preview ? (previewActive ? "10.8.0.1" : "") : forti.dns
+  readonly property string dnsSuffix: preview ? (previewActive ? "office.example.test" : "") : forti.dnsSuffix
   readonly property string routes: preview ? (previewActive ? "10.8.0.0/24" : "") : forti.routes
-  readonly property int connectedSeconds: preview ? (previewActive ? 742 : 0) : forti.connectedSeconds
-  readonly property real sentBytes: preview ? (previewActive ? 412000 : 0) : forti.sentBytes
-  readonly property real recvBytes: preview ? (previewActive ? 1840000 : 0) : forti.recvBytes
+  readonly property int connectedSeconds: preview ? (previewActive ? 754 : 0) : forti.connectedSeconds
+  readonly property real sentBytes: preview ? (previewActive ? 1258291 : 0) : forti.sentBytes
+  readonly property real recvBytes: preview ? (previewActive ? 8847360 : 0) : forti.recvBytes
   readonly property var profiles: preview ? [
     { name: "office", authMode: "saml", gateway: "vpn.example.test:443", username: "", realm: "corp", trustedCert: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", safe: true, active: previewActive }
   ] : forti.profiles
@@ -56,11 +64,11 @@ Panel {
   readonly property color foreground: barHost ? barHost.foreground : Commons.Color.foreground
   readonly property color urgent: barHost ? barHost.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
-  readonly property color muted: dim
   readonly property color iconColor: active ? foreground : dim
   readonly property color barIconColor: active ? barForeground : Qt.darker(barForeground, 1.55)
   readonly property string fontFamily: barHost ? barHost.fontFamily : styleFont.family
-  readonly property bool changesLocked: !preview && forti.connected
+  readonly property bool headerHasCursor: cursorActive && focusSection === "header" && installed
+  readonly property bool detailsHasCursor: cursorActive && focusSection === "details" && active
 
   Commons.Translations {
     id: strings
@@ -68,31 +76,38 @@ Panel {
   }
 
   readonly property string tooltipText: {
-    if (!installed && (preview || (forti.statusReady && forti.statusOk))) return strings.t("tooltip.missing")
-    if ((forti.connecting || forti.loginActive) && !preview) return strings.t("meta.connecting")
-    if (active && connection !== "") return strings.t("tooltip.connected").arg(connection)
-    if (active) return strings.t("meta.connectedSimple")
-    return strings.t("tooltip.disconnected")
+    if (!preview && !forti.statusReady) return Model.plainText(strings.t("title"), 64)
+    if (!preview && !forti.statusOk) return Model.plainText(strings.t("error.status"), 160)
+    if (!installed) return Model.plainText(strings.t("tooltip.missing"), 160)
+    if ((forti.connecting || forti.loginActive) && !preview) return Model.plainText(strings.t("meta.connecting"), 160)
+    return Model.tooltip({
+      installed: installed,
+      connected: active,
+      connection: connection,
+      virtualIp: virtualIp
+    }, strings.t("tooltip.connected"), strings.t("tooltip.disconnected"))
   }
 
   readonly property string heroMeta: {
-    if (!installed && !preview && forti.statusReady && forti.statusOk) return strings.t("meta.missing")
-    if ((forti.connecting || forti.loginActive) && !preview) return strings.t("meta.connecting")
-    if (active && connection !== "") return strings.t("meta.connected").arg(connection)
-    if (active) return strings.t("meta.connectedSimple")
-    return strings.t("meta.disconnected")
+    if (!preview && !forti.statusReady) return Model.plainText(strings.t("meta.checking"), 120)
+    if (!preview && !forti.statusOk) return Model.plainText(strings.t("error.status"), 120)
+    if (!installed) return Model.plainText(strings.t("meta.missing"), 120)
+    if ((forti.connecting || forti.loginActive) && !preview) return Model.plainText(strings.t("meta.connecting"), 120)
+    if (active && connection !== "") return Model.plainText(strings.t("meta.connected").arg(Model.plainText(connection, 64)), 120)
+    if (active) return Model.plainText(strings.t("meta.connectedSimple"), 120)
+    return Model.plainText(strings.t("meta.disconnected"), 120)
   }
 
   readonly property string toggleHint: {
-    if (forti.loginActive || forti.connecting) return strings.t("toggle.cancel")
-    return active ? strings.t("toggle.disconnect") : strings.t("toggle.connect")
+    if (forti.loginActive || forti.connecting) return Model.plainText(strings.t("toggle.cancel"), 120)
+    return Model.plainText(active ? strings.t("toggle.disconnect") : strings.t("toggle.connect"), 120)
   }
 
   readonly property string translatedError: {
     var raw = preview ? "" : forti.lastError
     if (raw === "") return ""
     var key = Model.errorKey(raw)
-    return key !== "" ? strings.t(key) : raw
+    return Model.plainText(key !== "" ? strings.t(key) : raw, 200)
   }
 
   readonly property string missingInstallCommand: {
@@ -102,10 +117,170 @@ Panel {
     return pkgs.length > 0 ? ("yay -S --needed " + pkgs.join(" ")) : ""
   }
 
+  readonly property bool probedCertMatchesInput: {
+    if (forti.probedSha256 === "") return false
+    var cleaned = String(formTrustedCert || "").replace(/[:\s]+/g, "").toLowerCase()
+    return cleaned === forti.probedSha256.toLowerCase()
+  }
+
+  function cursorOrder() {
+    if (!installed) return []
+    var order = ["header", "add"]
+    if (profiles.length > 0) {
+      order.push("profiles")
+      order.push("actions")
+    }
+    return order
+  }
+
+  function ensureCursor() {
+    if (formOpen) return
+    if (profiles.length === 0) {
+      if (focusSection === "profiles" || focusSection === "actions") focusSection = "add"
+      profileIndex = 0
+    } else {
+      if (profileIndex >= profiles.length) profileIndex = Math.max(0, profiles.length - 1)
+      if (profileIndex < 0) profileIndex = 0
+    }
+    if (!active && focusSection === "details") focusSection = "header"
+  }
+
+  function moveCursor(dx, dy) {
+    if (!installed || formOpen || loginActive) return
+    var logicalDx = Commons.I18n.rightToLeft ? -dx : dx
+    cursorActive = true
+    ensureCursor()
+    if (logicalDx !== 0) {
+      if (focusSection === "actions") {
+        if (logicalDx > 0 && actionFocus === "edit") actionFocus = "delete"
+        else if (logicalDx < 0 && actionFocus === "delete") actionFocus = "edit"
+        return
+      }
+      if (focusSection === "header" && logicalDx < 0 && active) {
+        focusSection = "details"
+        return
+      }
+      if (focusSection === "details" && logicalDx > 0) {
+        focusSection = "header"
+        return
+      }
+      return
+    }
+    if (dy === 0) return
+    if (focusSection === "details") focusSection = "header"
+    if (focusSection === "profiles") {
+      if (dy < 0 && profileIndex === 0) {
+        focusSection = "add"
+        scrollCursorIntoView()
+        return
+      }
+      if (dy > 0 && profileIndex >= profiles.length - 1) {
+        focusSection = "actions"
+        actionFocus = "edit"
+        scrollCursorIntoView()
+        return
+      }
+      profileIndex = Math.max(0, Math.min(profiles.length - 1, profileIndex + dy))
+      scrollCursorIntoView()
+      return
+    }
+    var order = cursorOrder()
+    var current = order.indexOf(focusSection)
+    if (current < 0) current = 0
+    var next = Math.max(0, Math.min(order.length - 1, current + dy))
+    focusSection = order[next]
+    if (focusSection === "profiles" && order[current] !== "actions")
+      profileIndex = dy > 0 ? 0 : Math.max(0, profiles.length - 1)
+    if (focusSection === "actions") actionFocus = "edit"
+    scrollCursorIntoView()
+  }
+
+  function setHeaderCursor() {
+    cursorActive = true
+    focusSection = "header"
+    if (panelFlick) panelFlick.contentY = 0
+  }
+
   function selectedProfile() {
     if (!profiles || profiles.length === 0) return null
     var idx = Math.max(0, Math.min(profileIndex, profiles.length - 1))
     return profiles[idx] || null
+  }
+
+  function connectSelected() {
+    var profile = selectedProfile()
+    if (!profile) {
+      openForm()
+      return
+    }
+    if (profile.active === true || (active && connection === String(profile.name || ""))) {
+      forti.disconnectVpn()
+      return
+    }
+    if (changesLocked) {
+      forti.showActionError("Disconnect FortiVPN before starting another connection")
+      return
+    }
+    if (profile.safe === false) {
+      forti.showActionError("Unsafe connection name")
+      return
+    }
+    if (!opened) open()
+    forti.connectProfile(String(profile.name || ""))
+  }
+
+  function requestDelete() {
+    var profile = selectedProfile()
+    if (!profile) return
+    if (changesLocked) {
+      forti.showActionError("Disconnect FortiVPN before changing a connection")
+      return
+    }
+    if (!deleteArmed) {
+      deleteArmed = true
+      return
+    }
+    deleteArmed = false
+    forti.deleteProfile(String(profile.name || ""))
+  }
+
+  function activateCursor() {
+    if (!installed) return
+    if (formOpen) {
+      submitForm()
+      return
+    }
+    ensureCursor()
+    if (focusSection === "header") toggleVpn()
+    else if (focusSection === "details") detailsOpen = !detailsOpen
+    else if (focusSection === "profiles") connectSelected()
+    else if (focusSection === "actions" && actionFocus === "delete") requestDelete()
+    else if (focusSection === "actions") openEdit(selectedProfile())
+    else if (focusSection === "add") openForm()
+  }
+
+  function scrollItemIntoView(item) {
+    if (!panelFlick || !item) return
+    Qt.callLater(function() {
+      if (!item || !panelFlick) return
+      var margin = Style.space(6)
+      var point = item.mapToItem(panelFlick.contentItem, 0, 0)
+      var top = point.y
+      var bottom = top + item.height
+      var viewTop = panelFlick.contentY
+      var viewBottom = viewTop + panelFlick.height
+      var maxY = Math.max(0, panelFlick.contentHeight - panelFlick.height)
+      if (top < viewTop + margin) panelFlick.contentY = Math.max(0, top - margin)
+      else if (bottom > viewBottom - margin) panelFlick.contentY = Math.min(maxY, bottom + margin - panelFlick.height)
+    })
+  }
+
+  function scrollCursorIntoView() {
+    if ((focusSection === "profiles" || focusSection === "actions") && profileColumn && profileIndex >= 0 && profileIndex < profileColumn.children.length) {
+      scrollItemIntoView(profileColumn.children[profileIndex])
+    } else if (focusSection === "add") {
+      scrollItemIntoView(addButton)
+    }
   }
 
   function loginMessage() {
@@ -118,7 +293,9 @@ Panel {
   }
 
   function trafficText() {
-    return "↓ " + Model.formatBytes(recvBytes, Commons.I18n.formatNumber) + "  ↑ " + Model.formatBytes(sentBytes, Commons.I18n.formatNumber)
+    return strings.t("status.trafficValue")
+      .arg(Model.formatBytes(sentBytes, Commons.I18n.formatNumber))
+      .arg(Model.formatBytes(recvBytes, Commons.I18n.formatNumber))
   }
 
   function openForm() {
@@ -126,16 +303,21 @@ Panel {
       forti.showActionError(forti.lastError || "networkmanager-openconnect is not installed")
       return
     }
+    if (changesLocked) {
+      forti.showActionError("Disconnect FortiVPN before adding a connection")
+      return
+    }
     formMode = "add"
     formAuthMode = "password"
     formOpen = true
     deleteArmed = false
+    cursorActive = false
     formName = ""
     formGateway = ""
     formUsername = ""
     formRealm = ""
     formTrustedCert = ""
-    forti.clearProbe()
+    forti.cancelProbe()
     forti.clearActionError()
     Qt.callLater(function() {
       if (loadedPanel && loadedPanel.nameField)
@@ -145,7 +327,7 @@ Panel {
 
   function openEdit(profile) {
     if (!profile) return
-    if (active && connection === profile.name) {
+    if (changesLocked) {
       forti.showActionError("Disconnect FortiVPN before changing a connection")
       return
     }
@@ -153,12 +335,13 @@ Panel {
     formAuthMode = (profile.authMode === "saml") ? "saml" : "password"
     formOpen = true
     deleteArmed = false
+    cursorActive = false
     formName = String(profile.name || "")
     formGateway = String(profile.gateway || "")
     formUsername = String(profile.username || "")
     formRealm = String(profile.realm || "")
     formTrustedCert = String(profile.trustedCert || "")
-    forti.clearProbe()
+    forti.cancelProbe()
     forti.clearActionError()
     Qt.callLater(function() {
       if (loadedPanel && loadedPanel.gatewayField)
@@ -166,11 +349,16 @@ Panel {
     })
   }
 
+  function closeForm() {
+    formOpen = false
+    Qt.callLater(function() { if (loadedPanel) loadedPanel.forceActiveFocus() })
+  }
+
   function dismissForm() {
     if (forti.saving) forti.cancelSave()
-    forti.clearProbe()
+    forti.cancelProbe()
     forti.clearActionError()
-    formOpen = false
+    closeForm()
   }
 
   function submitForm() {
@@ -206,17 +394,27 @@ Panel {
     }
     if (profiles.length === 1 && profiles[0] && profiles[0].safe !== false) {
       if (!opened) open()
-      forti.connectProfile(profiles[0].name)
+      forti.connectProfile(String(profiles[0].name || ""))
       return
     }
     if (!opened) open()
-    else if (profiles.length === 0) openForm()
+    else if (profiles.length > 0) {
+      cursorActive = true
+      focusSection = "profiles"
+      profileIndex = 0
+    } else {
+      openForm()
+    }
   }
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
   onOpenedChanged: if (opened) {
+    cursorActive = false
+    focusSection = "header"
+    profileIndex = 0
+    actionFocus = "edit"
     detailsOpen = false
     deleteArmed = false
     if (panelFlick) panelFlick.contentY = 0
@@ -228,9 +426,14 @@ Panel {
     forti.panelOpen = false
     if (forti.saving) forti.cancelSave()
     if (forti.loginActive || forti.connecting) forti.cancelLogin()
-    forti.clearProbe()
+    forti.cancelProbe()
     formOpen = false
     detailsOpen = false
+  }
+
+  onProfileIndexChanged: {
+    deleteArmed = false
+    scrollCursorIntoView()
   }
 
   Service {
@@ -241,10 +444,22 @@ Panel {
 
   Connections {
     target: forti
+    function onInstalledChanged() {
+      if (!forti.installed && !root.preview) {
+        root.formOpen = false
+        root.detailsOpen = false
+        root.cursorActive = false
+      }
+    }
+    function onProfilesChanged() { root.ensureCursor() }
     function onSaveFinished(ok, kind) {
       if (ok && (kind === "add" || kind === "edit")) {
-        root.formOpen = false
-        root.forti.clearProbe()
+        root.forti.cancelProbe()
+        root.closeForm()
+      } else if (!ok) {
+        Qt.callLater(function() {
+          if (root.formError) root.scrollItemIntoView(root.formError)
+        })
       }
       if (ok && kind === "delete") root.deleteArmed = false
     }
@@ -259,6 +474,38 @@ Panel {
       } else {
         root.loginAnswer = ""
       }
+    }
+  }
+
+  Commons.ShellIpc {
+    target: root.ipcTarget
+    function open(): void { root.open() }
+    function close(): void { root.close() }
+    function show(): void { root.open() }
+    function hide(): void { root.close() }
+    function toggle(): void { root.toggle() }
+    function refresh(): string { forti.refresh(); return "ok" }
+    function connectVpn(): string {
+      if (root.active) return "ok"
+      if (!root.installed || forti.busy) return "busy"
+      if (root.profiles.length === 1 && root.profiles[0] && root.profiles[0].safe !== false) {
+        if (!root.opened) root.open()
+        forti.connectProfile(String(root.profiles[0].name || ""))
+        return "ok"
+      }
+      root.open()
+      return "ok"
+    }
+    function disconnectVpn(): string { forti.disconnectVpn(); return "ok" }
+    function status(): string { return forti.statusText }
+    function addForm(): string {
+      root.open()
+      if (!root.installed) {
+        forti.showActionError("networkmanager-openconnect is not installed")
+        return "not_installed"
+      }
+      root.openForm()
+      return "ok"
     }
   }
 
@@ -295,6 +542,125 @@ Panel {
       font.pixelSize: root.styleFont.bodySmall
       wrapMode: Text.Wrap
       horizontalAlignment: Text.AlignRight
+    }
+  }
+
+  component ProfileRow: CursorSurface {
+    id: profileRow
+    property var profile: null
+    property int rowIndex: 0
+    readonly property bool currentProfile: (profile && profile.active === true) || (root.active && root.connection !== "" && profile && String(profile.name || "") === root.connection)
+    readonly property string metaText: Model.profileMeta(profile)
+
+    hasCursor: root.cursorActive && root.focusSection === "profiles" && root.profileIndex === rowIndex
+    current: currentProfile
+    foreground: root.foreground
+    implicitHeight: Math.max(profileContent.implicitHeight, profileActions.implicitHeight) + root.styleSpacing.rowPaddingX
+
+    MouseArea {
+      anchors.left: parent.left
+      anchors.top: parent.top
+      anchors.bottom: parent.bottom
+      anchors.right: profileActions.left
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: {
+        root.cursorActive = true
+        root.focusSection = "profiles"
+        if (root.profileIndex !== profileRow.rowIndex) root.deleteArmed = false
+        root.profileIndex = profileRow.rowIndex
+      }
+      onClicked: {
+        root.deleteArmed = false
+        root.profileIndex = profileRow.rowIndex
+        root.connectSelected()
+      }
+    }
+
+    Column {
+      id: profileContent
+      anchors.left: parent.left
+      anchors.right: profileActions.left
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(8)
+      spacing: Style.space(1)
+
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        text: Model.plainText(profileRow.profile ? profileRow.profile.name : "", 64)
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: root.styleFont.body
+        font.bold: profileRow.currentProfile
+        elide: Text.ElideRight
+      }
+
+      Text {
+        visible: text !== ""
+        width: parent.width
+        textFormat: Text.PlainText
+        text: profileRow.currentProfile ? strings.t("profiles.current").arg(profileRow.metaText) : profileRow.metaText
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: root.styleFont.caption
+        elide: Text.ElideRight
+      }
+    }
+
+    Row {
+      id: profileActions
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(6)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(2)
+
+      PanelActionButton {
+        iconText: "󰏫"
+        tooltipText: Model.plainText(strings.t("action.edit"), 80)
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        enabled: !root.changesLocked && !root.busy
+        hasCursor: root.cursorActive && root.focusSection === "actions" && root.profileIndex === profileRow.rowIndex && root.actionFocus === "edit"
+        onHovered: function(on) {
+          if (!on) return
+          root.cursorActive = true
+          root.focusSection = "actions"
+          root.actionFocus = "edit"
+          if (root.profileIndex !== profileRow.rowIndex) root.deleteArmed = false
+          root.profileIndex = profileRow.rowIndex
+        }
+        onClicked: {
+          root.deleteArmed = false
+          root.profileIndex = profileRow.rowIndex
+          root.openEdit(profileRow.profile)
+        }
+      }
+
+      PanelActionButton {
+        readonly property bool confirming: root.deleteArmed && root.profileIndex === profileRow.rowIndex
+        iconText: confirming ? "󰄬" : "󰆴"
+        tooltipText: Model.plainText(confirming ? strings.t("action.confirmDelete") : strings.t("action.delete"), 80)
+        foreground: root.foreground
+        hoverColor: confirming ? root.urgent : root.foreground
+        fontFamily: root.fontFamily
+        enabled: !root.changesLocked && !root.busy
+        hasCursor: root.cursorActive && root.focusSection === "actions" && root.profileIndex === profileRow.rowIndex && root.actionFocus === "delete"
+        onHovered: function(on) {
+          if (!on) return
+          root.cursorActive = true
+          root.focusSection = "actions"
+          root.actionFocus = "delete"
+          if (root.profileIndex !== profileRow.rowIndex) root.deleteArmed = false
+          root.profileIndex = profileRow.rowIndex
+        }
+        onClicked: {
+          if (root.profileIndex !== profileRow.rowIndex) root.deleteArmed = false
+          root.profileIndex = profileRow.rowIndex
+          root.requestDelete()
+        }
+      }
     }
   }
 
@@ -336,16 +702,33 @@ Panel {
     content: PanelKeyCatcher {
       id: keyCatcher
       property alias panelFlick: panelFlick
+      property alias profileColumn: profileColumn
+      property alias addButton: addButton
+      property alias formError: formError
       property alias nameField: nameField
       property alias gatewayField: gatewayField
+      property alias usernameField: usernameField
+      property alias realmField: realmField
+      property alias trustedCertField: trustedCertField
       property alias loginField: loginField
       implicitHeight: column.implicitHeight
       anchors.fill: parent
       blocked: root.formOpen || root.loginActive
+      onMoveRequested: function(dx, dy) {
+        if (root.formOpen || root.loginActive) return
+        if (!root.cursorActive) { root.cursorActive = true; return }
+        root.moveCursor(dx, dy)
+      }
+      onActivateRequested: {
+        if (root.cursorActive || root.formOpen) root.activateCursor()
+      }
       onCloseRequested: {
         if (root.loginActive || forti.connecting) forti.cancelLogin()
         else if (root.formOpen) root.dismissForm()
         else root.close()
+      }
+      onTabRequested: function(direction) {
+        if (!root.formOpen && !root.loginActive) root.switchPanel(direction)
       }
 
       Flickable {
@@ -364,50 +747,67 @@ Panel {
           width: panelFlick.width
           spacing: Style.space(12)
 
-          PanelHero {
-            id: hero
+          Item {
+            id: header
             width: parent.width
-            title: strings.t("title")
-            meta: root.heroMeta
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-            iconOpacity: root.active ? 1.0 : 0.5
-            iconComponent: Component {
-              Text {
-                textFormat: Text.PlainText
-                text: "󰦝"
-                color: root.iconColor
-                font.family: root.fontFamily
-                font.pixelSize: root.styleFont.display
-              }
+            implicitHeight: hero.implicitHeight
+            readonly property bool ringVisible: root.headerHasCursor
+            readonly property bool detailsRing: root.detailsHasCursor
+            function focusHero() { root.setHeaderCursor() }
+            function focusDetails() {
+              root.cursorActive = true
+              root.focusSection = "details"
             }
-            trailingControl: Component {
-              Row {
-                spacing: Style.space(8)
 
-                Button {
-                  visible: root.active && !root.loginActive
-                  anchors.verticalCenter: parent.verticalCenter
-                  iconText: root.detailsOpen ? "󰅃" : "󰅀"
-                  tooltipText: root.detailsOpen ? strings.t("status.hideDetails") : strings.t("status.details")
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  onClicked: root.detailsOpen = !root.detailsOpen
+            PanelHero {
+              id: hero
+              width: parent.width
+              title: Model.plainText(strings.t("title"), 64)
+              meta: root.heroMeta
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              iconOpacity: root.active ? 1.0 : 0.5
+              iconComponent: Component {
+                Text {
+                  textFormat: Text.PlainText
+                  text: "󰦝"
+                  color: root.iconColor
+                  font.family: root.fontFamily
+                  font.pixelSize: root.styleFont.display
                 }
+              }
+              trailingControl: Component {
+                Row {
+                  spacing: Style.space(8)
 
-                ToggleSwitch {
-                  id: powerSwitch
-                  visible: root.installed
-                  anchors.verticalCenter: parent.verticalCenter
-                  checked: root.active
-                  busy: root.busy
-                  foreground: hero.foreground
-                  onToggled: root.toggleVpn()
+                  Button {
+                    visible: root.active && !root.loginActive
+                    anchors.verticalCenter: parent.verticalCenter
+                    iconText: root.detailsOpen ? "󰅃" : "󰅀"
+                    tooltipText: Model.plainText(root.detailsOpen ? strings.t("status.hideDetails") : strings.t("status.details"), 80)
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    hasCursor: header.detailsRing
+                    onHovered: function(on) { if (on) header.focusDetails() }
+                    onClicked: root.detailsOpen = !root.detailsOpen
+                  }
 
-                  PanelToolTip {
-                    visible: powerSwitch.containsMouse
-                    text: root.toggleHint
-                    fontFamily: hero.fontFamily
+                  ToggleSwitch {
+                    id: powerSwitch
+                    visible: root.installed
+                    anchors.verticalCenter: parent.verticalCenter
+                    checked: root.active
+                    busy: root.busy
+                    hasCursor: header.ringVisible
+                    foreground: hero.foreground
+                    onHovered: function(on) { if (on) header.focusHero() }
+                    onToggled: root.toggleVpn()
+
+                    PanelToolTip {
+                      visible: powerSwitch.containsMouse
+                      text: root.toggleHint
+                      fontFamily: hero.fontFamily
+                    }
                   }
                 }
               }
@@ -415,6 +815,7 @@ Panel {
           }
 
           BorderSurface {
+            id: formError
             visible: root.translatedError !== ""
             width: parent.width
             radius: Style.cornerRadius
@@ -443,6 +844,7 @@ Panel {
             width: parent.width
             spacing: root.styleSpacing.labelGap
             InfoPair { label: strings.t("status.address"); value: root.virtualIp !== "" ? root.virtualIp : root.gateway }
+            InfoPair { visible: root.dnsSuffix !== ""; label: strings.t("status.dnsSuffix"); value: root.dnsSuffix }
             InfoPair { visible: root.connectedSeconds > 0; label: strings.t("status.duration"); value: Model.formatDuration(root.connectedSeconds, Commons.I18n.formatNumber) }
             InfoPair {
               visible: root.sentBytes > 0 || root.recvBytes > 0
@@ -456,6 +858,7 @@ Panel {
               spacing: root.styleSpacing.labelGap
               InfoPair { visible: root.gateway !== ""; label: strings.t("status.gateway"); value: root.gateway }
               InfoPair { visible: root.device !== ""; label: strings.t("status.device"); value: root.device }
+              InfoPair { visible: root.virtualIp6 !== ""; label: strings.t("status.address6"); value: root.virtualIp6 }
               InfoPair { visible: root.dns !== ""; label: strings.t("status.dns"); value: root.dns }
               InfoPair { visible: root.routes !== ""; label: strings.t("status.routes"); value: root.routes }
             }
@@ -546,15 +949,33 @@ Panel {
               }
 
               Button {
+                id: lockedInfo
+                visible: root.changesLocked
+                anchors.left: profilesHeader.right
+                anchors.leftMargin: Style.space(4)
+                anchors.verticalCenter: parent.verticalCenter
+                iconText: "󰋽"
+                tooltipText: Model.plainText(strings.t("profiles.locked"), 160)
+                foreground: root.dim
+                fontFamily: root.fontFamily
+              }
+
+              Button {
                 id: addButton
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 iconText: "󰐕"
-                tooltipText: strings.t("action.add")
+                tooltipText: Model.plainText(strings.t("action.add"), 80)
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 enabled: !root.changesLocked
                 opacity: root.changesLocked ? 0.45 : 1
+                hasCursor: root.cursorActive && root.focusSection === "add"
+                onHovered: function(on) {
+                  if (!on) return
+                  root.cursorActive = true
+                  root.focusSection = "add"
+                }
                 onClicked: root.openForm()
               }
             }
@@ -583,125 +1004,19 @@ Panel {
             }
 
             Column {
+              id: profileColumn
               visible: root.profiles.length > 0
               width: parent.width
               spacing: Style.space(6)
 
               Repeater {
                 model: root.profiles
-                CursorSurface {
-                  id: profileRow
+                ProfileRow {
                   required property var modelData
                   required property int index
-                  readonly property bool currentProfile: modelData.active === true || (root.active && root.connection !== "" && String(modelData.name || "") === root.connection)
-                  readonly property bool changesLocked: root.busy || currentProfile
-                  readonly property string metaText: Model.profileMeta(modelData)
-
-                  width: parent.width
-                  current: currentProfile
-                  foreground: root.foreground
-                  implicitHeight: Math.max(profileContent.implicitHeight, profileActions.implicitHeight) + root.styleSpacing.rowPaddingX
-
-                  MouseArea {
-                    anchors.left: parent.left
-                    anchors.top: parent.top
-                    anchors.bottom: parent.bottom
-                    anchors.right: profileActions.left
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onEntered: {
-                      if (root.profileIndex !== profileRow.index) root.deleteArmed = false
-                      root.profileIndex = profileRow.index
-                    }
-                    onClicked: {
-                      root.deleteArmed = false
-                      root.profileIndex = profileRow.index
-                      if (profileRow.currentProfile) forti.disconnectVpn()
-                      else forti.connectProfile(String(profileRow.modelData.name || ""))
-                    }
-                  }
-
-                  Column {
-                    id: profileContent
-                    anchors.left: parent.left
-                    anchors.right: profileActions.left
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: Style.space(10)
-                    anchors.rightMargin: Style.space(8)
-                    spacing: Style.space(1)
-
-                    Text {
-                      width: parent.width
-                      textFormat: Text.PlainText
-                      text: Model.plainText(profileRow.modelData.name, 64)
-                      color: root.foreground
-                      font.family: root.fontFamily
-                      font.pixelSize: root.styleFont.body
-                      font.bold: profileRow.currentProfile
-                      elide: Text.ElideRight
-                    }
-
-                    Text {
-                      visible: text !== ""
-                      width: parent.width
-                      textFormat: Text.PlainText
-                      text: profileRow.metaText
-                      color: root.muted
-                      font.family: root.fontFamily
-                      font.pixelSize: root.styleFont.caption
-                      elide: Text.ElideRight
-                    }
-                  }
-
-                  Row {
-                    id: profileActions
-                    anchors.right: parent.right
-                    anchors.rightMargin: Style.space(6)
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Style.space(2)
-
-                    PanelActionButton {
-                      iconText: "󰏫"
-                      tooltipText: strings.t("action.edit")
-                      foreground: root.foreground
-                      fontFamily: root.fontFamily
-                      enabled: !profileRow.changesLocked
-                      onHovered: function(on) {
-                        if (!on) return
-                        if (root.profileIndex !== profileRow.index) root.deleteArmed = false
-                        root.profileIndex = profileRow.index
-                      }
-                      onClicked: {
-                        root.deleteArmed = false
-                        root.profileIndex = profileRow.index
-                        root.openEdit(profileRow.modelData)
-                      }
-                    }
-
-                    PanelActionButton {
-                      readonly property bool confirming: root.deleteArmed && root.profileIndex === profileRow.index
-                      iconText: confirming ? "󰄬" : "󰆴"
-                      tooltipText: confirming ? strings.t("action.confirmDelete") : strings.t("action.delete")
-                      foreground: root.foreground
-                      hoverColor: confirming ? root.urgent : root.foreground
-                      fontFamily: root.fontFamily
-                      enabled: !profileRow.changesLocked
-                      onHovered: function(on) {
-                        if (!on) return
-                        if (root.profileIndex !== profileRow.index) root.deleteArmed = false
-                        root.profileIndex = profileRow.index
-                      }
-                      onClicked: {
-                        if (root.deleteArmed && root.profileIndex === profileRow.index) {
-                          root.deleteArmed = false
-                          forti.deleteProfile(String(profileRow.modelData.name || ""))
-                        } else {
-                          root.profileIndex = profileRow.index
-                          root.deleteArmed = true
-                        }
-                      }
-                    }
-                  }
+                  width: profileColumn.width
+                  profile: modelData
+                  rowIndex: index
                 }
               }
             }
@@ -784,6 +1099,7 @@ Panel {
                 selected: root.formAuthMode === "password"
                 foreground: root.foreground
                 fontFamily: root.fontFamily
+                enabled: !forti.saving
                 onClicked: root.formAuthMode = "password"
               }
 
@@ -792,6 +1108,7 @@ Panel {
                 selected: root.formAuthMode === "saml"
                 foreground: root.foreground
                 fontFamily: root.fontFamily
+                enabled: !forti.saving
                 onClicked: root.formAuthMode = "saml"
               }
             }
@@ -799,18 +1116,20 @@ Panel {
             TextField {
               id: nameField
               width: parent.width
-              enabled: root.formMode === "add"
+              enabled: !forti.saving && root.formMode === "add"
               text: root.formName
               placeholderText: strings.t("form.name")
               foreground: root.foreground
               font.family: root.fontFamily
               onTextChanged: root.formName = text
+              Keys.onReturnPressed: gatewayField.forceActiveFocus()
               Keys.onEscapePressed: root.dismissForm()
             }
 
             TextField {
               id: gatewayField
               width: parent.width
+              enabled: !forti.saving
               text: root.formGateway
               placeholderText: strings.t("form.gateway")
               foreground: root.foreground
@@ -819,37 +1138,50 @@ Panel {
                 root.formGateway = text
                 forti.clearProbe()
               }
+              Keys.onReturnPressed: {
+                if (root.formAuthMode === "password") usernameField.forceActiveFocus()
+                else realmField.forceActiveFocus()
+              }
               Keys.onEscapePressed: root.dismissForm()
             }
 
             TextField {
+              id: usernameField
               visible: root.formAuthMode === "password"
               width: parent.width
+              enabled: !forti.saving
               text: root.formUsername
               placeholderText: strings.t("form.username")
               foreground: root.foreground
               font.family: root.fontFamily
               onTextChanged: root.formUsername = text
+              Keys.onReturnPressed: realmField.forceActiveFocus()
               Keys.onEscapePressed: root.dismissForm()
             }
 
             TextField {
+              id: realmField
               width: parent.width
+              enabled: !forti.saving
               text: root.formRealm
               placeholderText: strings.t("form.realm")
               foreground: root.foreground
               font.family: root.fontFamily
               onTextChanged: root.formRealm = text
+              Keys.onReturnPressed: trustedCertField.forceActiveFocus()
               Keys.onEscapePressed: root.dismissForm()
             }
 
             TextField {
+              id: trustedCertField
               width: parent.width
+              enabled: !forti.saving
               text: root.formTrustedCert
               placeholderText: strings.t("form.trustedCert")
               foreground: root.foreground
               font.family: root.fontFamily
               onTextChanged: root.formTrustedCert = text
+              Keys.onReturnPressed: root.submitForm()
               Keys.onEscapePressed: root.dismissForm()
             }
 
@@ -858,7 +1190,7 @@ Panel {
               bordered: true
               iconText: "󱆈"
               text: forti.probing ? strings.t("form.probing") : strings.t("form.probe")
-              enabled: !forti.probing && root.formGateway.trim() !== ""
+              enabled: !forti.probing && !forti.saving && root.formGateway.trim() !== ""
               foreground: root.foreground
               fontFamily: root.fontFamily
               onClicked: forti.probeCert(root.formGateway)
@@ -915,8 +1247,9 @@ Panel {
                 Button {
                   width: parent.width
                   iconText: "󰄬"
-                  text: strings.t("form.useCert")
-                  selected: true
+                  text: root.probedCertMatchesInput ? strings.t("form.certPinned") : strings.t("form.useCert")
+                  selected: !root.probedCertMatchesInput
+                  enabled: !forti.saving
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   onClicked: root.formTrustedCert = forti.probedSha256
