@@ -58,6 +58,7 @@
   "login.username": "Inserisci il nome utente",
   "missing.title": "Backend FortiVPN non pronto",
   "missing.body": "Installa i pacchetti necessari per gestire qui i profili Fortinet SSL-VPN:",
+  "hint.refresh": "Ricontrolla",
   "error.status": "Impossibile leggere lo stato di NetworkManager.",
   "error.noNmcli": "NetworkManager (nmcli) non è installato. Esegui: yay -S --needed networkmanager",
   "error.noPlugin": "networkmanager-fortisslvpn non è installato. Esegui: yay -S --needed networkmanager-fortisslvpn",

@@ -56,10 +56,12 @@ Panel {
   readonly property var styleSpacing: Style.spacing
   readonly property color foreground: barHost ? barHost.foreground : Commons.Color.foreground
   readonly property color urgent: barHost ? barHost.urgent : Commons.Color.urgent
-  readonly property color muted: Qt.darker(foreground, 1.55)
-  readonly property color iconColor: active ? urgent : foreground
-  readonly property color barIconColor: active ? urgent : foreground
+  readonly property color dim: Qt.darker(foreground, 1.55)
+  readonly property color muted: dim
+  readonly property color iconColor: active ? foreground : dim
+  readonly property color barIconColor: active ? barForeground : Qt.darker(barForeground, 1.55)
   readonly property string fontFamily: barHost ? barHost.fontFamily : styleFont.family
+  readonly property bool changesLocked: !preview && forti.connected
 
   Commons.Translations {
     id: strings
@@ -265,31 +267,39 @@ Panel {
     }
   }
 
-  component InfoPair: Row {
+  component InfoPair: Item {
+    id: infoPair
     property string label: ""
     property string value: ""
+    visible: value !== ""
     width: parent ? parent.width : 0
-    spacing: Style.space(8)
+    implicitHeight: Math.max(infoLabel.implicitHeight, infoValue.implicitHeight)
 
     Text {
-      width: Math.min(implicitWidth, parent.width * 0.42)
+      id: infoLabel
+      anchors.left: parent.left
+      anchors.top: parent.top
       textFormat: Text.PlainText
-      text: parent.label
-      color: root.muted
+      text: infoPair.label
+      color: root.foreground
+      opacity: 0.6
       font.family: root.fontFamily
       font.pixelSize: root.styleFont.bodySmall
-      elide: Text.ElideRight
     }
 
     Text {
-      width: parent.width - Math.min(parent.children[0].implicitWidth, parent.width * 0.42) - Style.space(8)
+      id: infoValue
+      anchors.left: infoLabel.right
+      anchors.leftMargin: Style.space(8)
+      anchors.right: parent.right
+      anchors.top: parent.top
       textFormat: Text.PlainText
-      text: parent.value
+      text: Model.plainText(infoPair.value, 200)
       color: root.foreground
       font.family: root.fontFamily
       font.pixelSize: root.styleFont.bodySmall
+      wrapMode: Text.Wrap
       horizontalAlignment: Text.AlignRight
-      elide: Text.ElideRight
     }
   }
 
@@ -456,24 +466,35 @@ Panel {
             }
           }
 
+          PanelSeparator {
+            visible: !root.loginActive && (root.installed || (!root.preview && forti.statusReady && forti.statusOk))
+            foreground: root.foreground
+          }
+
           Column {
             visible: !root.installed && !root.preview && forti.statusReady && forti.statusOk && !root.loginActive
             width: parent.width
-            spacing: Style.space(6)
+            spacing: Style.space(8)
 
-            PanelSectionHeader {
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
               text: strings.t("missing.title")
-              foreground: root.foreground
-              fontFamily: root.fontFamily
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: root.styleFont.body
+              horizontalAlignment: Text.AlignHCenter
+              wrapMode: Text.WordWrap
             }
 
             Text {
               width: parent.width
               textFormat: Text.PlainText
               text: strings.t("missing.body")
-              color: root.muted
+              color: root.dim
               font.family: root.fontFamily
-              font.pixelSize: root.styleFont.bodySmall
+              font.pixelSize: root.styleFont.caption
+              horizontalAlignment: Text.AlignHCenter
               wrapMode: Text.WordWrap
             }
 
@@ -500,27 +521,69 @@ Panel {
                 wrapMode: Text.WrapAnywhere
               }
             }
+
+            Button {
+              anchors.horizontalCenter: parent.horizontalCenter
+              text: strings.t("hint.refresh")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              enabled: !forti.refreshing
+              onClicked: forti.refresh()
+            }
           }
 
           Column {
             visible: root.installed && !root.loginActive && !root.formOpen
             width: parent.width
-            spacing: Style.space(8)
+            spacing: Style.space(10)
 
-            PanelSectionHeader {
-              text: strings.t("section.profiles")
-              foreground: root.foreground
-              fontFamily: root.fontFamily
+            Item {
+              width: parent.width
+              height: Math.max(profilesHeader.implicitHeight, addButton.implicitHeight)
+
+              PanelSectionHeader {
+                id: profilesHeader
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                text: strings.t("section.profiles")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+
+              Button {
+                id: addButton
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                iconText: "󰐕"
+                tooltipText: strings.t("action.add")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                enabled: !root.changesLocked
+                opacity: root.changesLocked ? 0.45 : 1
+                onClicked: root.openForm()
+              }
             }
 
             Text {
               visible: root.profiles.length === 0
               width: parent.width
               textFormat: Text.PlainText
-              text: strings.t("profiles.empty") + " — " + strings.t("profiles.emptyHint")
-              color: root.muted
+              text: strings.t("profiles.empty")
+              color: root.dim
               font.family: root.fontFamily
-              font.pixelSize: root.styleFont.bodySmall
+              font.pixelSize: root.styleFont.body
+              horizontalAlignment: Text.AlignHCenter
+            }
+
+            Text {
+              visible: root.profiles.length === 0
+              width: parent.width
+              textFormat: Text.PlainText
+              text: strings.t("profiles.emptyHint")
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: root.styleFont.caption
+              horizontalAlignment: Text.AlignHCenter
               wrapMode: Text.WordWrap
             }
 
@@ -647,14 +710,6 @@ Panel {
                 }
               }
             }
-
-            Button {
-              width: parent.width
-              text: strings.t("action.add")
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              onClicked: root.openForm()
-            }
           }
 
           Column {
@@ -732,7 +787,6 @@ Panel {
               Button {
                 text: strings.t("form.authPassword")
                 selected: root.formAuthMode === "password"
-                bordered: true
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 onClicked: root.formAuthMode = "password"
@@ -741,7 +795,6 @@ Panel {
               Button {
                 text: strings.t("form.authSaml")
                 selected: root.formAuthMode === "saml"
-                bordered: true
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 onClicked: root.formAuthMode = "saml"
