@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.gbordiga.forti-vpn-panel",
+  "name": "forti-vpn-panel",
+  "version": "1.0.0",
+  "author": "gbordiga",
+  "license": "MIT",
+  "description": "Unofficial Omarchy bar widget for Fortinet SSL-VPN via NetworkManager (networkmanager-fortisslvpn / openfortivpn): status, profiles, SHA-256 certificate pinning, and connect actions.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "FortiVPN",
+    "description": "Unofficial Fortinet SSL-VPN state, connect a saved NetworkManager profile, and disconnect.",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 15
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 5,
+        "max": 3600,
+        "step": 5,
+        "defaultValue": 15
+      }
+    ]
+  }
+}
