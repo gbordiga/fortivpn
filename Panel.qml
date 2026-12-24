@@ -518,94 +518,121 @@ Panel {
               wrapMode: Text.WordWrap
             }
 
-            Repeater {
-              model: root.profiles
-              BorderSurface {
-                required property var modelData
-                required property int index
-                width: parent.width
-                radius: Style.cornerRadius
-                color: Style.normalFillFor(root.foreground)
-                borderSpec: Border.flat(modelData.active ? root.iconColor : root.foreground, Style.normalBorderWidth)
-                implicitHeight: rowCol.implicitHeight + Style.space(16)
+            Column {
+              visible: root.profiles.length > 0
+              width: parent.width
+              spacing: Style.space(6)
 
-                Column {
-                  id: rowCol
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                  anchors.leftMargin: Style.space(10)
-                  anchors.rightMargin: Style.space(10)
-                  spacing: Style.space(6)
+              Repeater {
+                model: root.profiles
+                CursorSurface {
+                  id: profileRow
+                  required property var modelData
+                  required property int index
+                  readonly property bool currentProfile: modelData.active === true || (root.active && root.connection !== "" && String(modelData.name || "") === root.connection)
+                  readonly property bool changesLocked: root.busy || currentProfile
+                  readonly property string metaText: Model.profileMeta(modelData)
 
-                  Row {
-                    width: parent.width
-                    spacing: Style.space(8)
+                  width: parent.width
+                  current: currentProfile
+                  foreground: root.foreground
+                  implicitHeight: Math.max(profileContent.implicitHeight, profileActions.implicitHeight) + root.styleSpacing.rowPaddingX
 
-                    Column {
-                      width: parent.width - connectBtn.implicitWidth - Style.space(8)
-                      spacing: Style.space(2)
+                  MouseArea {
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.right: profileActions.left
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onEntered: {
+                      if (root.profileIndex !== profileRow.index) root.deleteArmed = false
+                      root.profileIndex = profileRow.index
+                    }
+                    onClicked: {
+                      root.deleteArmed = false
+                      root.profileIndex = profileRow.index
+                      if (profileRow.currentProfile) forti.disconnectVpn()
+                      else forti.connectProfile(String(profileRow.modelData.name || ""))
+                    }
+                  }
 
-                      Text {
-                        width: parent.width
-                        textFormat: Text.PlainText
-                        text: Model.plainText(modelData.name, 64)
-                        color: root.foreground
-                        font.family: root.fontFamily
-                        font.pixelSize: root.styleFont.body
-                        font.bold: true
-                        elide: Text.ElideRight
-                      }
+                  Column {
+                    id: profileContent
+                    anchors.left: parent.left
+                    anchors.right: profileActions.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: Style.space(10)
+                    anchors.rightMargin: Style.space(8)
+                    spacing: Style.space(1)
 
-                      Text {
-                        width: parent.width
-                        textFormat: Text.PlainText
-                        text: Model.profileMeta(modelData)
-                        color: root.muted
-                        font.family: root.fontFamily
-                        font.pixelSize: root.styleFont.caption
-                        elide: Text.ElideRight
-                      }
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: Model.plainText(profileRow.modelData.name, 64)
+                      color: root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: root.styleFont.body
+                      font.bold: profileRow.currentProfile
+                      elide: Text.ElideRight
                     }
 
-                    Button {
-                      id: connectBtn
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: modelData.active ? strings.t("toggle.disconnect") : strings.t("toggle.connect")
-                      selected: modelData.active === true
-                      foreground: root.foreground
-                      fontFamily: root.fontFamily
-                      onClicked: {
-                        root.profileIndex = index
-                        if (modelData.active) forti.disconnectVpn()
-                        else forti.connectProfile(String(modelData.name || ""))
-                      }
+                    Text {
+                      visible: text !== ""
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: profileRow.metaText
+                      color: root.muted
+                      font.family: root.fontFamily
+                      font.pixelSize: root.styleFont.caption
+                      elide: Text.ElideRight
                     }
                   }
 
                   Row {
-                    spacing: Style.space(8)
+                    id: profileActions
+                    anchors.right: parent.right
+                    anchors.rightMargin: Style.space(6)
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Style.space(2)
 
-                    Button {
-                      text: strings.t("action.edit")
+                    PanelActionButton {
+                      iconText: "󰏫"
+                      tooltipText: strings.t("action.edit")
                       foreground: root.foreground
                       fontFamily: root.fontFamily
+                      enabled: !profileRow.changesLocked
+                      onHovered: function(on) {
+                        if (!on) return
+                        if (root.profileIndex !== profileRow.index) root.deleteArmed = false
+                        root.profileIndex = profileRow.index
+                      }
                       onClicked: {
-                        root.profileIndex = index
-                        root.openEdit(modelData)
+                        root.deleteArmed = false
+                        root.profileIndex = profileRow.index
+                        root.openEdit(profileRow.modelData)
                       }
                     }
 
-                    Button {
-                      text: (root.deleteArmed && root.profileIndex === index) ? strings.t("action.confirmDelete") : strings.t("action.delete")
-                      foreground: (root.deleteArmed && root.profileIndex === index) ? root.urgent : root.foreground
+                    PanelActionButton {
+                      readonly property bool confirming: root.deleteArmed && root.profileIndex === profileRow.index
+                      iconText: confirming ? "󰄬" : "󰆴"
+                      tooltipText: confirming ? strings.t("action.confirmDelete") : strings.t("action.delete")
+                      foreground: root.foreground
+                      hoverColor: confirming ? root.urgent : root.foreground
                       fontFamily: root.fontFamily
+                      enabled: !profileRow.changesLocked
+                      onHovered: function(on) {
+                        if (!on) return
+                        if (root.profileIndex !== profileRow.index) root.deleteArmed = false
+                        root.profileIndex = profileRow.index
+                      }
                       onClicked: {
-                        if (root.deleteArmed && root.profileIndex === index) {
+                        if (root.deleteArmed && root.profileIndex === profileRow.index) {
                           root.deleteArmed = false
-                          forti.deleteProfile(String(modelData.name || ""))
+                          forti.deleteProfile(String(profileRow.modelData.name || ""))
                         } else {
-                          root.profileIndex = index
+                          root.profileIndex = profileRow.index
                           root.deleteArmed = true
                         }
                       }
