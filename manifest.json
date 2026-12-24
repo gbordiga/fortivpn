@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "author": "gbordiga",
   "license": "MIT",
-  "description": "Unofficial Omarchy bar widget for Fortinet SSL-VPN via NetworkManager (networkmanager-fortisslvpn / openfortivpn): status, profiles, SHA-256 certificate pinning, and connect actions.",
+  "description": "Unofficial Omarchy bar widget for Fortinet SSL-VPN via NetworkManager (networkmanager-openconnect): Password/OTP, Browser SSO (SAML / M365), and SHA-256 certificate pinning.",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "Panel.qml" },
   "barWidget": {

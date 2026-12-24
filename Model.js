@@ -68,8 +68,6 @@ function errorKey(message) {
   var exact = {
     "Status error": "error.status",
     "NetworkManager (nmcli) is not installed": "error.noNmcli",
-    "networkmanager-fortisslvpn is not installed": "error.noPlugin",
-    "openfortivpn is not installed": "error.noOpenfortivpn",
     "networkmanager-openconnect is not installed": "error.noOpenconnect",
     "Local SAML port 8020 is already in use": "error.samlPortBusy",
     "Browser SSO sign-in did not return a VPN session cookie": "error.samlFailed",

@@ -29,7 +29,6 @@ Panel {
   property string formUsername: ""
   property string formRealm: ""
   property string formTrustedCert: ""
-  property bool formOtp: false
   property bool deleteArmed: false
   property string loginAnswer: ""
 
@@ -48,7 +47,7 @@ Panel {
   readonly property real sentBytes: preview ? (previewActive ? 412000 : 0) : forti.sentBytes
   readonly property real recvBytes: preview ? (previewActive ? 1840000 : 0) : forti.recvBytes
   readonly property var profiles: preview ? [
-    { name: "office", gateway: "vpn.example.test:443", username: "ada", realm: "corp", trustedCert: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", otp: true, safe: true, active: previewActive }
+    { name: "office", authMode: "saml", gateway: "vpn.example.test:443", username: "", realm: "corp", trustedCert: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", safe: true, active: previewActive }
   ] : forti.profiles
 
   readonly property var barHost: bar
@@ -99,8 +98,6 @@ Panel {
   readonly property string missingInstallCommand: {
     var pkgs = []
     if (!forti.nmcliInstalled) pkgs.push("networkmanager")
-    if (!forti.openfortivpnInstalled) pkgs.push("openfortivpn")
-    if (!forti.pluginInstalled) pkgs.push("networkmanager-fortisslvpn")
     if (!forti.openconnectInstalled) pkgs.push("networkmanager-openconnect")
     return pkgs.length > 0 ? ("yay -S --needed " + pkgs.join(" ")) : ""
   }
@@ -126,7 +123,7 @@ Panel {
 
   function openForm() {
     if (!installed) {
-      forti.showActionError(forti.lastError || "networkmanager-fortisslvpn is not installed")
+      forti.showActionError(forti.lastError || "networkmanager-openconnect is not installed")
       return
     }
     formMode = "add"
@@ -138,7 +135,6 @@ Panel {
     formUsername = ""
     formRealm = ""
     formTrustedCert = ""
-    formOtp = false
     forti.clearProbe()
     forti.clearActionError()
     Qt.callLater(function() {
@@ -162,7 +158,6 @@ Panel {
     formUsername = String(profile.username || "")
     formRealm = String(profile.realm || "")
     formTrustedCert = String(profile.trustedCert || "")
-    formOtp = profile.otp === true
     forti.clearProbe()
     forti.clearActionError()
     Qt.callLater(function() {
@@ -186,8 +181,7 @@ Panel {
       gateway: formGateway,
       username: formUsername,
       realm: formRealm,
-      trustedCert: formTrustedCert,
-      otp: formOtp
+      trustedCert: formTrustedCert
     }
     if (formMode === "edit") forti.editProfile(fields)
     else forti.addProfile(fields)
@@ -927,29 +921,6 @@ Panel {
                   fontFamily: root.fontFamily
                   onClicked: root.formTrustedCert = forti.probedSha256
                 }
-              }
-            }
-
-            Row {
-              visible: root.formAuthMode === "password"
-              width: parent.width
-              spacing: Style.space(8)
-
-              Text {
-                anchors.verticalCenter: parent.verticalCenter
-                width: parent.width - otpSwitch.implicitWidth - Style.space(8)
-                textFormat: Text.PlainText
-                text: strings.t("form.otp")
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: root.styleFont.bodySmall
-              }
-
-              ToggleSwitch {
-                id: otpSwitch
-                checked: root.formOtp
-                foreground: root.foreground
-                onToggled: root.formOtp = !root.formOtp
               }
             }
 

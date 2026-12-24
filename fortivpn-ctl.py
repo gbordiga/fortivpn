@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Collect and manage Fortinet SSL-VPN state via NetworkManager (nmcli).
+"""Collect and manage Fortinet SSL-VPN state via NetworkManager (openconnect).
 
-Wraps `nmcli` for `org.freedesktop.NetworkManager.fortisslvpn` connections
-backed by `networkmanager-fortisslvpn` and `openfortivpn`. No elevated
-privileges are used; NetworkManager handles VPN privileges via polkit.
-Passwords and OTP codes are never placed in JSON output, logs, or CLI argv.
+Wraps `nmcli` and `openconnect --protocol=fortinet` for
+`org.freedesktop.NetworkManager.openconnect` connections (`protocol=fortinet`).
+Supports both interactive Password/OTP authentication (`openconnect --authenticate`)
+and passwordless Browser SSO / SAML (e.g. Microsoft 365 / Entra ID).
+No elevated privileges are used; NetworkManager handles VPN privileges via polkit.
+Passwords, OTP codes, and session cookies are never placed in JSON output, logs,
+disk files, or CLI argv.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import os
 import pty
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -29,13 +33,10 @@ import urllib.parse
 from pathlib import Path
 
 NMCLI = "/usr/bin/nmcli"
-OPENFORTIVPN = "/usr/bin/openfortivpn"
 OPENCONNECT = "/usr/bin/openconnect"
 OPENSSL = "/usr/bin/openssl"
 XDG_OPEN = "/usr/bin/xdg-open"
-NM_FORTI_SERVICE = Path("/usr/lib/NetworkManager/VPN/nm-fortisslvpn-service.name")
 NM_OPENCONNECT_SERVICE = Path("/usr/lib/NetworkManager/VPN/nm-openconnect-service.name")
-FORTI_SERVICE_TYPE = "org.freedesktop.NetworkManager.fortisslvpn"
 OPENCONNECT_SERVICE_TYPE = "org.freedesktop.NetworkManager.openconnect"
 SAML_PORT = 8020
 
@@ -227,22 +228,22 @@ def list_forti_profiles():
         if d_code != 0:
             continue
         details = parse_nmcli_show(d_out)
-        service_type = details.get("vpn.service-type", "")
-        vpn_data = parse_vpn_data(details.get("vpn.data", ""))
-        if service_type == FORTI_SERVICE_TYPE:
-            auth_mode = "password"
-        elif service_type == OPENCONNECT_SERVICE_TYPE and vpn_data.get("protocol") == "fortinet":
-            auth_mode = "saml"
-        else:
+        if details.get("vpn.service-type") != OPENCONNECT_SERVICE_TYPE:
             continue
+        vpn_data = parse_vpn_data(details.get("vpn.data", ""))
+        if vpn_data.get("protocol") != "fortinet":
+            continue
+        raw_auth = str(vpn_data.get("forti-auth", "")).strip().lower()
+        if raw_auth in ("password", "saml"):
+            auth_mode = raw_auth
+        else:
+            auth_mode = "password" if vpn_data.get("user") else "saml"
         gateway = clip(vpn_data.get("gateway", ""), 128)
         username = clip(vpn_data.get("user", ""), 64) if auth_mode == "password" else ""
         realm = clip(vpn_data.get("realm", ""), 64)
         trusted_cert = str(vpn_data.get("trusted-cert", "")).strip().lower()
         if not SAFE_SHA256.match(trusted_cert):
             trusted_cert = ""
-        otp_flags = str(vpn_data.get("otp-flags", "")).strip()
-        otp = auth_mode == "password" and otp_flags in ("1", "2")
         profile = {
             "name": clip(name, 64),
             "uuid": clip(uuid, 64),
@@ -251,7 +252,6 @@ def list_forti_profiles():
             "username": username,
             "realm": realm,
             "trustedCert": trusted_cert,
-            "otp": otp,
             "safe": bool(SAFE_NAME.match(name)),
             "active": active == "yes",
         }
@@ -295,16 +295,12 @@ def list_forti_profiles():
 
 def snapshot():
     nmcli_ok = bool(find_binary(NMCLI, "nmcli"))
-    plugin_ok = NM_FORTI_SERVICE.is_file()
-    openforti_ok = bool(find_binary(OPENFORTIVPN, "openfortivpn"))
     openconnect_ok = NM_OPENCONNECT_SERVICE.is_file() and bool(find_binary(OPENCONNECT, "openconnect"))
-    installed = nmcli_ok and ((plugin_ok and openforti_ok) or openconnect_ok)
+    installed = nmcli_ok and openconnect_ok
     base = {
         "ok": True,
         "installed": installed,
         "nmcliInstalled": nmcli_ok,
-        "pluginInstalled": plugin_ok,
-        "openfortivpnInstalled": openforti_ok,
         "openconnectInstalled": openconnect_ok,
         "connected": False,
         "connection": "",
@@ -335,11 +331,8 @@ def snapshot():
     if active_info:
         base["connected"] = True
         base.update(active_info)
-    if not installed and not base["error"]:
-        if not plugin_ok:
-            base["error"] = "networkmanager-fortisslvpn is not installed"
-        elif not openforti_ok:
-            base["error"] = "openfortivpn is not installed"
+    if not openconnect_ok and not base["error"]:
+        base["error"] = "networkmanager-openconnect is not installed"
     return base
 
 
@@ -353,7 +346,6 @@ def validate_profile(payload):
     username = "" if auth_mode == "saml" else str(data.get("username") or "").strip()
     realm = str(data.get("realm") or "").strip()
     trusted_cert = str(data.get("trustedCert") or "").strip().lower().replace(":", "")
-    otp = (data.get("otp") is True) if auth_mode == "password" else False
 
     if not name:
         return None, "Connection name is required"
@@ -378,51 +370,25 @@ def validate_profile(payload):
         "username": username,
         "realm": realm,
         "trustedCert": trusted_cert,
-        "otp": otp,
     }, ""
 
 
 def build_vpn_data_string(cleaned):
-    if cleaned.get("authMode") == "saml":
-        pairs = [
-            "protocol=fortinet",
-            f"gateway={cleaned['gateway']}",
-            "cookie-flags=2",
-            "gateway-flags=2",
-            "gwcert-flags=2",
-        ]
-        if cleaned["realm"]:
-            pairs.append(f"realm={cleaned['realm']}")
-        if cleaned["trustedCert"]:
-            pairs.append(f"trusted-cert={cleaned['trustedCert']}")
-        return ",".join(pairs)
     pairs = [
+        "protocol=fortinet",
         f"gateway={cleaned['gateway']}",
-        "password-flags=2",
+        f"forti-auth={cleaned['authMode']}",
+        "cookie-flags=2",
+        "gateway-flags=2",
+        "gwcert-flags=2",
     ]
-    if cleaned["username"]:
+    if cleaned["authMode"] == "password" and cleaned["username"]:
         pairs.append(f"user={cleaned['username']}")
     if cleaned["realm"]:
         pairs.append(f"realm={cleaned['realm']}")
     if cleaned["trustedCert"]:
         pairs.append(f"trusted-cert={cleaned['trustedCert']}")
-    if cleaned["otp"]:
-        pairs.append("otp-flags=2")
     return ",".join(pairs)
-
-
-def backend_error_for_mode(auth_mode, state):
-    if not state.get("nmcliInstalled"):
-        return "NetworkManager (nmcli) is not installed"
-    if auth_mode == "saml":
-        if not state.get("openconnectInstalled"):
-            return "networkmanager-openconnect is not installed"
-        return ""
-    if not state.get("pluginInstalled"):
-        return "networkmanager-fortisslvpn is not installed"
-    if not state.get("openfortivpnInstalled"):
-        return "openfortivpn is not installed"
-    return ""
 
 
 def find_profile(name):
@@ -438,12 +404,10 @@ def add_connection(payload):
     if error:
         return {"ok": False, "message": error}
     existing, state = find_profile(cleaned["name"])
-    backend_err = backend_error_for_mode(cleaned["authMode"], state)
-    if backend_err:
-        return {"ok": False, "message": backend_err}
+    if not state.get("installed"):
+        return {"ok": False, "message": state.get("error") or "networkmanager-openconnect is not installed"}
     if existing:
         return {"ok": False, "message": "That connection name already exists"}
-    vpn_type = "openconnect" if cleaned["authMode"] == "saml" else "fortisslvpn"
     args = [
         "connection",
         "add",
@@ -452,7 +416,7 @@ def add_connection(payload):
         "con-name",
         cleaned["name"],
         "vpn-type",
-        vpn_type,
+        "openconnect",
         "vpn.data",
         build_vpn_data_string(cleaned),
     ]
@@ -467,34 +431,12 @@ def edit_connection(payload):
     if error:
         return {"ok": False, "message": error}
     existing, state = find_profile(cleaned["name"])
-    backend_err = backend_error_for_mode(cleaned["authMode"], state)
-    if backend_err:
-        return {"ok": False, "message": backend_err}
+    if not state.get("installed"):
+        return {"ok": False, "message": state.get("error") or "networkmanager-openconnect is not installed"}
     if state.get("connected") and state.get("connection") == cleaned["name"]:
         return {"ok": False, "message": "Disconnect FortiVPN before changing a connection"}
     if not existing:
         return {"ok": False, "message": "That connection does not exist"}
-    if existing.get("authMode", "password") != cleaned["authMode"]:
-        del_code, del_out, del_err = run_nmcli(["connection", "delete", "uuid", existing["uuid"]], DISCONNECT_TIMEOUT)
-        if del_code != 0:
-            return {"ok": False, "message": clip(del_err or del_out or "Could not update the connection", 200)}
-        vpn_type = "openconnect" if cleaned["authMode"] == "saml" else "fortisslvpn"
-        args = [
-            "connection",
-            "add",
-            "type",
-            "vpn",
-            "con-name",
-            cleaned["name"],
-            "vpn-type",
-            vpn_type,
-            "vpn.data",
-            build_vpn_data_string(cleaned),
-        ]
-        code, out, err = run_nmcli(args, CMD_TIMEOUT)
-        if code != 0:
-            return {"ok": False, "message": clip(err or out or "Could not update the connection", 200)}
-        return {"ok": True, "message": "Connection updated"}
     args = [
         "connection",
         "modify",
@@ -623,26 +565,96 @@ def cancel_pty(pid, fd):
     kill_and_reap(pid)
 
 
-def classify_nmcli_prompt(text):
+def emit(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def activate_openconnect_with_cookie(uuid, gateway, cookie_pair, gwcert, scrub_values=()):
+    binary = find_binary(NMCLI, "nmcli")
+    if not binary:
+        emit({"event": "done", "ok": False, "message": "NetworkManager (nmcli) is not installed"})
+        return 2
+    secrets_blob = (
+        f"vpn.secrets.gateway:{gateway}\n"
+        f"vpn.secrets.cookie:{cookie_pair}\n"
+        f"vpn.secrets.gwcert:{gwcert}\n"
+    ).encode("utf-8")
+
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, secrets_blob)
+    os.close(w_fd)
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    try:
+        proc = subprocess.run(
+            [binary, "connection", "up", "uuid", uuid, "passwd-file", f"/dev/fd/{r_fd}"],
+            pass_fds=(r_fd,),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        emit({"event": "done", "ok": False, "message": "Login timed out"})
+        return 2
+    except OSError as exc:
+        emit({"event": "done", "ok": False, "message": clip(str(exc), 200)})
+        return 2
+    finally:
+        try:
+            os.close(r_fd)
+        except OSError:
+            pass
+
+    if proc.returncode == 0:
+        emit({"event": "done", "ok": True, "message": "Connected"})
+        return 0
+    raw_err = proc.stderr or proc.stdout or "Login failed"
+    for val in (cookie_pair, *scrub_values):
+        if val:
+            raw_err = raw_err.replace(val, "")
+    last_line = raw_err.strip().splitlines()[-1] if raw_err.strip() else "Login failed"
+    emit({"event": "done", "ok": False, "message": clip(last_line, 200) or "Login failed"})
+    return 2
+
+
+def parse_openconnect_auth_output(text):
+    """Parse `COOKIE=...`, `HOST=...`, `FINGERPRINT=...` from `openconnect --authenticate`."""
+    values = {}
+    for line in (text or "").splitlines():
+        line = line.strip()
+        for key in ("COOKIE", "HOST", "FINGERPRINT"):
+            prefix = key + "="
+            if line.startswith(prefix):
+                raw_val = line[len(prefix) :].strip()
+                try:
+                    parts = shlex.split(raw_val)
+                    values[key] = parts[0] if parts else raw_val.strip("'\"")
+                except ValueError:
+                    values[key] = raw_val.strip("'\"")
+    return values
+
+
+def classify_openconnect_prompt(text):
     chunk = (text or "").strip()
     if not chunk:
         return None
+    lower_all = chunk.lower()
+    if "enter 'yes' to accept" in lower_all or "server certificate verify failed" in lower_all:
+        return {"event": "cert_error"}
     last_line = chunk.splitlines()[-1].strip()
     lower = last_line.lower()
     if not last_line.endswith(":"):
         return None
-    if any(tok in lower for tok in ("otp", "token", "passcode", "two-factor", "2fa", "verification")):
+    if any(tok in lower for tok in ("otp", "token", "passcode", "two-factor", "2fa", "verification", "code", "fortitoken")):
         return {"event": "prompt", "kind": "passcode", "secret": False, "prompt": clip(last_line, 160)}
     if "password" in lower:
         return {"event": "prompt", "kind": "password", "secret": True, "prompt": clip(last_line, 160)}
-    if "username" in lower or "user (" in lower:
+    if "username" in lower or lower == "user:":
         return {"event": "prompt", "kind": "username", "secret": False, "prompt": clip(last_line, 160)}
     return None
-
-
-def emit(payload):
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
 
 
 class ReusableHTTPServer(http.server.ThreadingHTTPServer):
@@ -700,15 +712,7 @@ def fetch_saml_cookie(gateway, session_id, trusted_cert=""):
     raise ValueError("Browser SSO sign-in did not return a VPN session cookie")
 
 
-def connect_saml_session(existing, state):
-    backend_err = backend_error_for_mode("saml", state)
-    if backend_err:
-        emit({"event": "done", "ok": False, "message": backend_err})
-        return 2
-    binary = find_binary(NMCLI, "nmcli")
-    if not binary:
-        emit({"event": "done", "ok": False, "message": "NetworkManager (nmcli) is not installed"})
-        return 2
+def connect_saml_session(existing):
     host, port = split_gateway(existing.get("gateway", ""))
     if not host:
         emit({"event": "done", "ok": False, "message": "Invalid gateway address"})
@@ -751,10 +755,7 @@ def connect_saml_session(existing, state):
     server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
     server_thread.start()
 
-    stop_flag = {"stopped": False}
-
     def stop(_signum=None, _frame=None):
-        stop_flag["stopped"] = True
         try:
             server.shutdown()
             server.server_close()
@@ -823,69 +824,36 @@ def connect_saml_session(existing, state):
         emit({"event": "done", "ok": False, "message": clip(str(exc), 200)})
         return 2
 
-    secrets_blob = (
-        f"vpn.secrets.gateway:{host}:{port}\n"
-        f"vpn.secrets.cookie:{cookie_pair}\n"
-        f"vpn.secrets.gwcert:sha256:{verified_sha256}\n"
-    ).encode("utf-8")
-
-    r_fd, w_fd = os.pipe()
-    os.write(w_fd, secrets_blob)
-    os.close(w_fd)
-    env = os.environ.copy()
-    env["LC_ALL"] = "C"
-    env["LANG"] = "C"
-    try:
-        proc = subprocess.run(
-            [binary, "connection", "up", "uuid", existing["uuid"], "passwd-file", f"/dev/fd/{r_fd}"],
-            pass_fds=(r_fd,),
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env=env,
-        )
-    except subprocess.TimeoutExpired:
-        emit({"event": "done", "ok": False, "message": "Login timed out"})
-        return 2
-    except OSError as exc:
-        emit({"event": "done", "ok": False, "message": clip(str(exc), 200)})
-        return 2
-    finally:
-        try:
-            os.close(r_fd)
-        except OSError:
-            pass
-
-    if proc.returncode == 0:
-        emit({"event": "done", "ok": True, "message": "Connected"})
-        return 0
-    raw_err = (proc.stderr or proc.stdout or "Login failed").replace(cookie_pair, "").replace(session_id, "")
-    last_line = raw_err.strip().splitlines()[-1] if raw_err.strip() else "Login failed"
-    emit({"event": "done", "ok": False, "message": clip(last_line, 200) or "Login failed"})
-    return 2
+    return activate_openconnect_with_cookie(
+        existing["uuid"],
+        f"{host}:{port}",
+        cookie_pair,
+        f"sha256:{verified_sha256}",
+        scrub_values=(session_id,),
+    )
 
 
-def connect_session(name):
-    if not SAFE_NAME.match(name or ""):
-        emit({"event": "done", "ok": False, "message": "Unsafe connection name"})
+def connect_password_session(existing):
+    oc_bin = find_binary(OPENCONNECT, "openconnect")
+    if not oc_bin:
+        emit({"event": "done", "ok": False, "message": "networkmanager-openconnect is not installed"})
         return 2
-    existing, state = find_profile(name)
-    if state.get("connected"):
-        emit({"event": "done", "ok": False, "message": "Disconnect FortiVPN before starting another connection"})
+    host, port = split_gateway(existing.get("gateway", ""))
+    if not host:
+        emit({"event": "done", "ok": False, "message": "Invalid gateway address"})
         return 2
-    if not existing:
-        emit({"event": "done", "ok": False, "message": "That connection does not exist"})
-        return 2
-    if existing.get("authMode") == "saml":
-        return connect_saml_session(existing, state)
-    backend_err = backend_error_for_mode("password", state)
-    if backend_err:
-        emit({"event": "done", "ok": False, "message": backend_err})
-        return 2
-    binary = find_binary(NMCLI, "nmcli")
-    if not binary:
-        emit({"event": "done", "ok": False, "message": "NetworkManager (nmcli) is not installed"})
-        return 2
+
+    cmd = [oc_bin, "--protocol=fortinet", "--authenticate"]
+    username = str(existing.get("username") or "").strip()
+    realm = str(existing.get("realm") or "").strip()
+    trusted_cert = str(existing.get("trustedCert") or "").strip().lower()
+    if username:
+        cmd.extend(["--user", username])
+    if realm:
+        cmd.extend(["--authgroup", realm])
+    if trusted_cert and SAFE_SHA256.match(trusted_cert):
+        cmd.append(f"--servercert=sha256:{trusted_cert}")
+    cmd.append(f"https://{host}:{port}")
 
     pid, fd = pty.fork()
     if pid == 0:
@@ -894,7 +862,7 @@ def connect_session(name):
         env["LC_ALL"] = "C"
         env["LANG"] = "C"
         try:
-            os.execve(binary, [binary, "connection", "up", "uuid", existing["uuid"], "--ask"], env)
+            os.execve(oc_bin, cmd, env)
         except OSError:
             os._exit(127)
 
@@ -932,7 +900,11 @@ def connect_session(name):
                 if len(output) > MAX_OUTPUT:
                     output = output[-MAX_OUTPUT:]
             text = strip_term(bytes(output).decode("utf-8", "replace"))
-            prompt = classify_nmcli_prompt(text[answered_at:])
+            prompt = classify_openconnect_prompt(text[answered_at:])
+            if prompt and prompt.get("event") == "cert_error":
+                cancel_pty(pid, fd)
+                emit({"event": "done", "ok": False, "message": "Server certificate could not be verified"})
+                return 2
             if prompt and prompt["prompt"] != last_prompt:
                 last_prompt = prompt["prompt"]
                 emit(prompt)
@@ -978,17 +950,46 @@ def connect_session(name):
             pass
 
     text = strip_term(bytes(output[-MAX_OUTPUT:]).decode("utf-8", "replace"))
-    for secret in sent_answers:
-        if secret:
-            text = text.replace(secret, "")
     exit_ok = status is not None and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
-    ok = exit_ok or ("successfully activated" in text.lower())
-    if ok:
-        emit({"event": "done", "ok": True, "message": "Connected"})
-        return 0
-    last_line = text.strip().splitlines()[-1] if text.strip() else "Login failed"
+    parsed = parse_openconnect_auth_output(text)
+    cookie_val = parsed.get("COOKIE", "")
+    fingerprint = parsed.get("FINGERPRINT", "") or (f"sha256:{trusted_cert}" if trusted_cert else "")
+    if exit_ok and cookie_val:
+        cookie_pair = cookie_val if cookie_val.startswith("SVPNCOOKIE=") else f"SVPNCOOKIE={cookie_val}"
+        return activate_openconnect_with_cookie(
+            existing["uuid"],
+            f"{host}:{port}",
+            cookie_pair,
+            fingerprint,
+            scrub_values=tuple(sent_answers),
+        )
+
+    scrubbed = text
+    for secret in (*sent_answers, cookie_val):
+        if secret:
+            scrubbed = scrubbed.replace(secret, "")
+    last_line = scrubbed.strip().splitlines()[-1] if scrubbed.strip() else "Login failed"
     emit({"event": "done", "ok": False, "message": clip(last_line, 200) or "Login failed"})
     return 2
+
+
+def connect_session(name):
+    if not SAFE_NAME.match(name or ""):
+        emit({"event": "done", "ok": False, "message": "Unsafe connection name"})
+        return 2
+    existing, state = find_profile(name)
+    if not state.get("installed"):
+        emit({"event": "done", "ok": False, "message": state.get("error") or "networkmanager-openconnect is not installed"})
+        return 2
+    if state.get("connected"):
+        emit({"event": "done", "ok": False, "message": "Disconnect FortiVPN before starting another connection"})
+        return 2
+    if not existing:
+        emit({"event": "done", "ok": False, "message": "That connection does not exist"})
+        return 2
+    if existing.get("authMode") == "saml":
+        return connect_saml_session(existing)
+    return connect_password_session(existing)
 
 
 def read_json_line():

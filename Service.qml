@@ -13,8 +13,6 @@ Item {
 
   property bool installed: false
   property bool nmcliInstalled: false
-  property bool pluginInstalled: false
-  property bool openfortivpnInstalled: false
   property bool openconnectInstalled: false
   property bool connected: false
   property string connection: ""
@@ -125,8 +123,6 @@ Item {
     statusOk = true
     installed = parsed.installed === true
     nmcliInstalled = parsed.nmcliInstalled === true
-    pluginInstalled = parsed.pluginInstalled === true
-    openfortivpnInstalled = parsed.openfortivpnInstalled === true
     openconnectInstalled = parsed.openconnectInstalled === true
     connected = parsed.connected === true
     if (_desired !== -1 && connected === (_desired === 1)) {
@@ -293,7 +289,7 @@ Item {
       return
     }
     if (!installed) {
-      showActionError(lastError || "networkmanager-fortisslvpn is not installed")
+      showActionError(lastError || "networkmanager-openconnect is not installed")
       saveFinished(false, kind)
       return
     }

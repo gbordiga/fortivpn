@@ -5,7 +5,7 @@ Guidelines for making changes and cutting releases in this repository.
 ## Identity & Naming
 
 - Plugin ID: `io.github.gbordiga.forti-vpn-panel` (permanent once listed on the Omarchy Plugin Marketplace — do not rename).
-- Marketplace listing name: `forti-vpn-panel` (`manifest.json` -> `name`). Keep descriptions explicitly **unofficial** for Fortinet SSL-VPN (`networkmanager-fortisslvpn` / `openfortivpn`).
+- Marketplace listing name: `forti-vpn-panel` (`manifest.json` -> `name`). Keep descriptions explicitly **unofficial** for Fortinet SSL-VPN (`networkmanager-openconnect`, `protocol=fortinet`).
 - UI title: `FortiVPN` (`i18n/en.json`, `i18n/it.json`, and `manifest.json` -> `barWidget.displayName`).
 - Default branch is `master`. Keep `master` working, because `omarchy plugin add` installs from `master` HEAD.
 
@@ -35,7 +35,7 @@ Always run:
 python3 -m unittest discover -s tests
 ```
 
-Tests must stay self-contained and pass on machines without `nmcli` or `networkmanager-fortisslvpn` installed.
+Tests must stay self-contained and pass on machines without `nmcli` or `networkmanager-openconnect` installed.
 
 When working on an Omarchy machine, also run:
 
