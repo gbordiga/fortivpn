@@ -21,7 +21,6 @@ import socket
 import ssl
 import subprocess
 import sys
-import termios
 import time
 from pathlib import Path
 
@@ -515,15 +514,6 @@ def probe_cert(payload):
     }
 
 
-def hide_pty_echo(fd):
-    try:
-        attrs = termios.tcgetattr(fd)
-        attrs[3] &= ~termios.ECHO
-        termios.tcsetattr(fd, termios.TCSANOW, attrs)
-    except termios.error:
-        pass
-
-
 def kill_and_reap(pid):
     try:
         os.kill(pid, signal.SIGTERM)
@@ -612,8 +602,8 @@ def connect_session(name):
         except OSError:
             os._exit(127)
 
-    hide_pty_echo(fd)
     output = bytearray()
+    sent_answers = []
 
     def stop(_signum=None, _frame=None):
         cancel_pty(pid, fd)
@@ -670,6 +660,8 @@ def connect_session(name):
                     cancel_pty(pid, fd)
                     emit({"event": "done", "ok": False, "message": "Login answer contains unsupported characters"})
                     return 2
+                if answer:
+                    sent_answers.append(answer)
                 os.write(fd, (answer + "\n").encode("utf-8"))
                 answered_at = len(text)
                 last_prompt = ""
@@ -690,6 +682,9 @@ def connect_session(name):
             pass
 
     text = strip_term(bytes(output[-MAX_OUTPUT:]).decode("utf-8", "replace"))
+    for secret in sent_answers:
+        if secret:
+            text = text.replace(secret, "")
     exit_ok = status is not None and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
     ok = exit_ok or ("successfully activated" in text.lower())
     if ok:

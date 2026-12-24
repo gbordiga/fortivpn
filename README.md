@@ -44,7 +44,7 @@ Removing the plugin does not delete your NetworkManager VPN connections.
 ## Security Notes
 
 - This plugin does not require sudo and does not use pkexec or any privilege-elevation wrapper; NetworkManager handles VPN interface and routing privileges via polkit.
-- VPN passwords and OTP codes are passed over a pseudo-TTY with echo disabled and are never placed in command-line arguments, JSON output, or logs.
+- VPN passwords and OTP codes are passed over a pseudo-TTY directly to `nmcli --ask` and are never placed in command-line arguments, JSON output, or logs.
 - Server certificates are never auto-trusted: optional pinning uses `openfortivpn`'s exact 64-character SHA-256 `trusted-cert` digest after explicit user confirmation.
 
 ## License
