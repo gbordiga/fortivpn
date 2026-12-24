@@ -46,6 +46,8 @@ SAFE_USER = re.compile(r"^[A-Za-z0-9._@+-]{0,64}$")
 SAFE_REALM = re.compile(r"^[A-Za-z0-9._ -]{0,64}$")
 SAFE_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 SAFE_ANSWER = re.compile(r"^[^\x00-\x08\x0b\x0c\x0e-\x1f]{0,128}$")
+SAFE_SESSION_ID = re.compile(r"^[\x21-\x7e]{1,512}$")
+SAFE_SECRET_LINE = re.compile(r"^[^\x00-\x1f\x7f]+$")
 HOSTNAME = re.compile(
     r"^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
     r"(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$"
@@ -53,12 +55,16 @@ HOSTNAME = re.compile(
 IPV4 = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 SAFE_DEV = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+INDEXED_KEY = re.compile(r"\[\d+\]$")
+ROUTE_DST = re.compile(r"\bdst\s*=\s*([^\s,]+)")
 
 MAX_TEXT = 160
 MAX_PROFILES = 32
 MAX_OUTPUT = 65536
+MAX_CALLBACK_PATH = 2048
 CMD_TIMEOUT = 10
 DISCONNECT_TIMEOUT = 20
+ACTIVATE_TIMEOUT = 35
 LOGIN_TIMEOUT = 180
 PROBE_TIMEOUT = 6
 
@@ -164,7 +170,11 @@ def parse_vpn_data(raw):
 
 
 def parse_nmcli_show(raw):
-    """Parse `nmcli -t connection show` key:value output into a dict."""
+    """Parse `nmcli -t connection show` key:value output into a dict.
+
+    Normalizes indexed NetworkManager keys such as `IP4.ADDRESS[1]` and
+    `IP4.DNS[1]` into `IP4.ADDRESS` and `IP4.DNS`.
+    """
     info = {}
     for line in (raw or "").splitlines():
         if ":" not in line:
@@ -172,7 +182,7 @@ def parse_nmcli_show(raw):
         parts = split_terse(line)
         if len(parts) < 2:
             continue
-        key = parts[0].strip()
+        key = INDEXED_KEY.sub("", parts[0].strip())
         val = ":".join(parts[1:]).strip()
         if key in info:
             if isinstance(info[key], list):
@@ -182,6 +192,25 @@ def parse_nmcli_show(raw):
         else:
             info[key] = val
     return info
+
+
+def as_list(value):
+    if value is None or value == "":
+        return []
+    if isinstance(value, list):
+        return [str(v).strip() for v in value if str(v).strip()]
+    return [str(value).strip()]
+
+
+def format_routes(raw_routes):
+    """Extract clean destination CIDRs from `nmcli` `IP4.ROUTE` values."""
+    seen = []
+    for item in as_list(raw_routes):
+        match = ROUTE_DST.search(item)
+        dest = match.group(1).strip() if match else item
+        if dest and dest not in seen:
+            seen.append(dest)
+    return clip(", ".join(seen), 200)
 
 
 def read_dev_stats(dev):
@@ -196,13 +225,25 @@ def read_dev_stats(dev):
         return 0, 0
 
 
+def normalize_nmcli_error(err, fallback):
+    text = str(err or "")
+    if "networkmanager is not running" in text.lower():
+        return "NetworkManager is not running"
+    lines = [
+        ln.strip()
+        for ln in text.splitlines()
+        if ln.strip() and not ln.strip().lower().startswith("hint:")
+    ]
+    return clip(lines[-1], 200) if lines else fallback
+
+
 def list_forti_profiles():
     code, out, err = run_nmcli(
         ["-t", "-f", "NAME,UUID,TYPE,ACTIVE,DEVICE", "connection", "show"],
         CMD_TIMEOUT,
     )
     if code != 0:
-        return [], clip(err or out or "Status error", 200)
+        return [], normalize_nmcli_error(err or out, "Status error")
     profiles = []
     active_info = None
     for line in out.splitlines():
@@ -218,7 +259,7 @@ def list_forti_profiles():
             [
                 "-t",
                 "-f",
-                "connection.id,connection.uuid,connection.timestamp,vpn.service-type,vpn.data,IP4.ADDRESS,IP6.ADDRESS,IP4.DNS,IP4.ROUTE",
+                "connection.id,connection.uuid,connection.timestamp,vpn.service-type,vpn.data,GENERAL.STATE,GENERAL.IP-IFACE,IP4.ADDRESS,IP6.ADDRESS,IP4.DNS,IP4.DOMAIN,IP4.ROUTE",
                 "connection",
                 "show",
                 "uuid",
@@ -245,6 +286,8 @@ def list_forti_profiles():
         trusted_cert = str(vpn_data.get("trusted-cert", "")).strip().lower()
         if not SAFE_SHA256.match(trusted_cert):
             trusted_cert = ""
+        general_state = str(details.get("GENERAL.STATE", "")).strip().lower()
+        is_activated = active == "yes" and (general_state == "" or general_state == "activated")
         profile = {
             "name": clip(name, 64),
             "uuid": clip(uuid, 64),
@@ -254,37 +297,34 @@ def list_forti_profiles():
             "realm": realm,
             "trustedCert": trusted_cert,
             "safe": bool(SAFE_NAME.match(name)),
-            "active": active == "yes",
+            "active": is_activated,
         }
         profiles.append(profile)
-        if active == "yes" and active_info is None:
-            ip4 = details.get("IP4.ADDRESS", "")
-            if isinstance(ip4, list):
-                ip4 = ip4[0]
-            ip6 = details.get("IP6.ADDRESS", "")
-            if isinstance(ip6, list):
-                ip6 = ip6[0]
-            dns_val = details.get("IP4.DNS", "")
-            if isinstance(dns_val, list):
-                dns_val = ", ".join(dns_val)
-            routes_val = details.get("IP4.ROUTE", "")
-            if isinstance(routes_val, list):
-                routes_val = ", ".join(routes_val)
+        if is_activated and active_info is None:
+            ip4_list = as_list(details.get("IP4.ADDRESS", ""))
+            ip6_list = as_list(details.get("IP6.ADDRESS", ""))
+            dns_list = as_list(details.get("IP4.DNS", ""))
+            domain_list = as_list(details.get("IP4.DOMAIN", ""))
+            ip4 = ip4_list[0] if ip4_list else ""
+            ip6 = ip6_list[0] if ip6_list else ""
+            ip_iface = str(details.get("GENERAL.IP-IFACE", "")).strip()
+            vpn_dev = ip_iface if SAFE_DEV.match(ip_iface) else (device if SAFE_DEV.match(device) else "")
             ts = 0
             try:
                 ts = int(details.get("connection.timestamp", "0") or "0")
             except ValueError:
                 ts = 0
             connected_seconds = max(0, int(time.time()) - ts) if ts > 0 else 0
-            rx, tx = read_dev_stats(device)
+            rx, tx = read_dev_stats(vpn_dev)
             active_info = {
                 "connection": profile["name"],
                 "gateway": gateway,
-                "device": clip(device, 32),
+                "device": clip(vpn_dev, 32),
                 "virtualIp": clip(str(ip4).split("/")[0], 64),
                 "virtualIp6": clip(str(ip6).split("/")[0], 80),
-                "dns": clip(dns_val, 128),
-                "routes": clip(routes_val, 200),
+                "dns": clip(", ".join(dns_list), 128),
+                "dnsSuffix": clip(", ".join(domain_list), 128),
+                "routes": format_routes(details.get("IP4.ROUTE", "")),
                 "connectedSeconds": connected_seconds,
                 "recvBytes": rx,
                 "sentBytes": tx,
@@ -310,6 +350,7 @@ def snapshot():
         "virtualIp": "",
         "virtualIp6": "",
         "dns": "",
+        "dnsSuffix": "",
         "routes": "",
         "connectedSeconds": 0,
         "sentBytes": 0,
@@ -346,7 +387,7 @@ def validate_profile(payload):
     gateway_raw = str(data.get("gateway") or "").strip()
     username = "" if auth_mode == "saml" else str(data.get("username") or "").strip()
     realm = str(data.get("realm") or "").strip()
-    trusted_cert = str(data.get("trustedCert") or "").strip().lower().replace(":", "")
+    trusted_cert = re.sub(r"[:\s]+", "", str(data.get("trustedCert") or "")).lower()
 
     if not name:
         return None, "Connection name is required"
@@ -407,6 +448,8 @@ def add_connection(payload):
     existing, state = find_profile(cleaned["name"])
     if not state.get("installed"):
         return {"ok": False, "message": state.get("error") or "networkmanager-openconnect is not installed"}
+    if state.get("connected"):
+        return {"ok": False, "message": "Disconnect FortiVPN before adding a connection"}
     if existing:
         return {"ok": False, "message": "That connection name already exists"}
     args = [
@@ -423,7 +466,7 @@ def add_connection(payload):
     ]
     code, out, err = run_nmcli(args, CMD_TIMEOUT)
     if code != 0:
-        return {"ok": False, "message": clip(err or out or "Could not add the connection", 200)}
+        return {"ok": False, "message": normalize_nmcli_error(err or out, "Could not add the connection")}
     return {"ok": True, "message": "Connection added"}
 
 
@@ -434,7 +477,7 @@ def edit_connection(payload):
     existing, state = find_profile(cleaned["name"])
     if not state.get("installed"):
         return {"ok": False, "message": state.get("error") or "networkmanager-openconnect is not installed"}
-    if state.get("connected") and state.get("connection") == cleaned["name"]:
+    if state.get("connected"):
         return {"ok": False, "message": "Disconnect FortiVPN before changing a connection"}
     if not existing:
         return {"ok": False, "message": "That connection does not exist"}
@@ -448,7 +491,7 @@ def edit_connection(payload):
     ]
     code, out, err = run_nmcli(args, CMD_TIMEOUT)
     if code != 0:
-        return {"ok": False, "message": clip(err or out or "Could not update the connection", 200)}
+        return {"ok": False, "message": normalize_nmcli_error(err or out, "Could not update the connection")}
     return {"ok": True, "message": "Connection updated"}
 
 
@@ -456,13 +499,13 @@ def delete_connection(name):
     if not SAFE_NAME.match(name or ""):
         return {"ok": False, "message": "Unsafe connection name"}
     existing, state = find_profile(name)
-    if state.get("connected") and state.get("connection") == name:
+    if state.get("connected"):
         return {"ok": False, "message": "Disconnect FortiVPN before changing a connection"}
     if not existing:
         return {"ok": False, "message": "That connection does not exist"}
     code, out, err = run_nmcli(["connection", "delete", "uuid", existing["uuid"]], DISCONNECT_TIMEOUT)
     if code != 0:
-        return {"ok": False, "message": clip(err or out or "Could not delete the connection", 200)}
+        return {"ok": False, "message": normalize_nmcli_error(err or out, "Could not delete the connection")}
     return {"ok": True, "message": "Connection removed"}
 
 
@@ -478,8 +521,47 @@ def disconnect(name=""):
         return {"ok": True, "message": "Disconnected"}
     code, out, err = run_nmcli(["connection", "down", "uuid", existing["uuid"]], DISCONNECT_TIMEOUT)
     if code != 0:
-        return {"ok": False, "message": clip(err or out or "Disconnect failed", 200)}
+        return {"ok": False, "message": normalize_nmcli_error(err or out, "Disconnect failed")}
     return {"ok": True, "message": "Disconnected"}
+
+
+def make_tls_context(verify=True):
+    if verify:
+        ctx = ssl.create_default_context()
+    else:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    if hasattr(ssl, "TLSVersion"):
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def compute_pin_sha256(der):
+    """Compute OpenConnect `pin-sha256:<base64(SHA-256(SPKI))>` from a DER cert."""
+    openssl_bin = find_binary(OPENSSL, "openssl")
+    if not openssl_bin or not der:
+        return ""
+    try:
+        p1 = subprocess.run(
+            [openssl_bin, "x509", "-inform", "DER", "-pubkey", "-noout"],
+            input=der,
+            capture_output=True,
+            timeout=4,
+        )
+        if p1.returncode != 0 or not p1.stdout:
+            return ""
+        p2 = subprocess.run(
+            [openssl_bin, "pkey", "-pubin", "-outform", "DER"],
+            input=p1.stdout,
+            capture_output=True,
+            timeout=4,
+        )
+        if p2.returncode != 0 or not p2.stdout:
+            return ""
+        return "pin-sha256:" + base64.b64encode(hashlib.sha256(p2.stdout).digest()).decode("ascii")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
 
 
 def probe_cert(payload):
@@ -487,9 +569,7 @@ def probe_cert(payload):
     host, port = split_gateway(gateway_raw)
     if not host:
         return {"ok": False, "message": "Invalid gateway address"}
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx = make_tls_context(verify=False)
     try:
         with socket.create_connection((host, int(port)), timeout=PROBE_TIMEOUT) as raw_sock:
             with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
@@ -530,42 +610,13 @@ def probe_cert(payload):
     }
 
 
-def compute_pin_sha256(der):
-    """Compute OpenConnect `pin-sha256:<base64(SHA-256(SPKI))>` from a DER cert."""
-    openssl_bin = find_binary(OPENSSL, "openssl")
-    if not openssl_bin or not der:
-        return ""
-    try:
-        p1 = subprocess.run(
-            [openssl_bin, "x509", "-inform", "DER", "-pubkey", "-noout"],
-            input=der,
-            capture_output=True,
-            timeout=4,
-        )
-        if p1.returncode != 0 or not p1.stdout:
-            return ""
-        p2 = subprocess.run(
-            [openssl_bin, "pkey", "-pubin", "-outform", "DER"],
-            input=p1.stdout,
-            capture_output=True,
-            timeout=4,
-        )
-        if p2.returncode != 0 or not p2.stdout:
-            return ""
-        return "pin-sha256:" + base64.b64encode(hashlib.sha256(p2.stdout).digest()).decode("ascii")
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-
-
 def probe_verified_pin(gateway, trusted_cert):
     """Connect to gateway, verify DER SHA-256 equals trusted_cert, return pin-sha256."""
     host, port = split_gateway(gateway)
     if not host:
         raise ValueError("Invalid gateway address")
     pinned = str(trusted_cert or "").strip().lower()
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx = make_tls_context(verify=False)
     try:
         with socket.create_connection((host, int(port)), timeout=PROBE_TIMEOUT) as raw_sock:
             with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
@@ -624,11 +675,51 @@ def emit(payload):
     sys.stdout.flush()
 
 
+def stdin_cancel_requested():
+    """Return True if stdin became readable with EOF or a cancel payload."""
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], 0.2)
+    except (OSError, ValueError):
+        return False
+    if sys.stdin not in ready:
+        return False
+    line = sys.stdin.readline()
+    if not line:
+        return True
+    try:
+        payload = json.loads(line)
+    except json.JSONDecodeError:
+        return True
+    return bool(payload.get("cancel"))
+
+
+def terminate_proc(proc):
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
 def activate_openconnect_with_cookie(uuid, gateway, cookie_pair, gwcert, scrub_values=()):
     binary = find_binary(NMCLI, "nmcli")
     if not binary:
         emit({"event": "done", "ok": False, "message": "NetworkManager (nmcli) is not installed"})
         return 2
+    for field in (gateway, cookie_pair, gwcert):
+        if not field or not SAFE_SECRET_LINE.match(field):
+            emit({"event": "done", "ok": False, "message": "Login failed"})
+            return 2
+
     secrets_blob = (
         f"vpn.secrets.gateway:{gateway}\n"
         f"vpn.secrets.cookie:{cookie_pair}\n"
@@ -641,41 +732,52 @@ def activate_openconnect_with_cookie(uuid, gateway, cookie_pair, gwcert, scrub_v
     env = os.environ.copy()
     env["LC_ALL"] = "C"
     env["LANG"] = "C"
+    proc = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [binary, "connection", "up", "uuid", uuid, "passwd-file", f"/dev/fd/{r_fd}"],
             pass_fds=(r_fd,),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=30,
             env=env,
         )
-    except subprocess.TimeoutExpired:
-        emit({"event": "done", "ok": False, "message": "Login timed out"})
-        return 2
     except OSError as exc:
+        os.close(r_fd)
         emit({"event": "done", "ok": False, "message": clip(str(exc), 200)})
         return 2
     finally:
-        try:
-            os.close(r_fd)
-        except OSError:
-            pass
+        if proc is not None:
+            try:
+                os.close(r_fd)
+            except OSError:
+                pass
+
+    deadline = time.monotonic() + ACTIVATE_TIMEOUT
+    try:
+        while proc.poll() is None:
+            if time.monotonic() >= deadline:
+                terminate_proc(proc)
+                emit({"event": "done", "ok": False, "message": "Login timed out"})
+                return 2
+            if stdin_cancel_requested():
+                terminate_proc(proc)
+                emit({"event": "done", "ok": False, "message": "Login canceled"})
+                return 2
+        stdout, stderr = proc.communicate(timeout=2)
+    except subprocess.TimeoutExpired:
+        terminate_proc(proc)
+        emit({"event": "done", "ok": False, "message": "Login timed out"})
+        return 2
 
     if proc.returncode == 0:
         emit({"event": "done", "ok": True, "message": "Connected"})
         return 0
-    raw_err = proc.stderr or proc.stdout or "Login failed"
-    for val in (cookie_pair, *scrub_values):
+    raw_err = stderr or stdout or "Login failed"
+    for val in (cookie_pair, gwcert, *scrub_values):
         if val:
             raw_err = raw_err.replace(val, "")
-    err_lines = [
-        ln.strip()
-        for ln in raw_err.splitlines()
-        if ln.strip() and not ln.strip().lower().startswith("hint:")
-    ]
-    last_line = err_lines[-1] if err_lines else "Login failed"
-    emit({"event": "done", "ok": False, "message": clip(last_line, 200) or "Login failed"})
+    emit({"event": "done", "ok": False, "message": normalize_nmcli_error(raw_err, "Login failed")})
     return 2
 
 
@@ -701,13 +803,36 @@ def classify_openconnect_prompt(text):
     if not chunk:
         return None
     lower_all = chunk.lower()
-    if "enter 'yes' to accept" in lower_all or "server certificate verify failed" in lower_all:
+    if any(
+        marker in lower_all
+        for marker in (
+            "enter 'yes' to accept",
+            "server certificate verify failed",
+            "certificate from vpn server",
+            "failed verification",
+            "certificate does not match",
+        )
+    ):
         return {"event": "cert_error"}
     last_line = chunk.splitlines()[-1].strip()
     lower = last_line.lower()
     if not last_line.endswith(":"):
         return None
-    if any(tok in lower for tok in ("otp", "token", "passcode", "two-factor", "2fa", "verification", "code", "fortitoken")):
+    if any(
+        tok in lower
+        for tok in (
+            "otp",
+            "token",
+            "passcode",
+            "two-factor",
+            "2fa",
+            "verification",
+            "code",
+            "fortitoken",
+            "challenge",
+            "response",
+        )
+    ):
         return {"event": "prompt", "kind": "passcode", "secret": False, "prompt": clip(last_line, 160)}
     if "password" in lower:
         return {"event": "prompt", "kind": "password", "secret": True, "prompt": clip(last_line, 160)}
@@ -726,15 +851,10 @@ def fetch_saml_cookie(gateway, session_id, trusted_cert=""):
     if not host:
         raise ValueError("Invalid gateway address")
     sid = str(session_id or "").strip()
-    if not sid or len(sid) > 512 or any(ord(ch) < 32 for ch in sid):
+    if not SAFE_SESSION_ID.match(sid):
         raise ValueError("Browser SSO sign-in did not return a VPN session cookie")
     pinned = str(trusted_cert or "").strip().lower()
-    if pinned:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-    else:
-        ctx = ssl.create_default_context()
+    ctx = make_tls_context(verify=not bool(pinned))
     try:
         with socket.create_connection((host, int(port)), timeout=15) as raw_sock:
             with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
@@ -761,7 +881,7 @@ def fetch_saml_cookie(gateway, session_id, trusted_cert=""):
                 resp.read(4096)
     except ssl.SSLCertVerificationError as exc:
         raise ValueError("Server certificate could not be verified") from exc
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         raise ValueError("Browser SSO sign-in did not return a VPN session cookie") from exc
 
     for item in set_cookies:
@@ -769,8 +889,14 @@ def fetch_saml_cookie(gateway, session_id, trusted_cert=""):
         if "=" not in token:
             continue
         cname, cval = token.split("=", 1)
-        if cname.strip() == "SVPNCOOKIE" and cval.strip():
-            return f"SVPNCOOKIE={cval.strip()}", pin_sha256
+        cval = cval.strip()
+        if (
+            cname.strip() == "SVPNCOOKIE"
+            and cval
+            and cval not in ("0", "deleted")
+            and SAFE_SECRET_LINE.match(cval)
+        ):
+            return f"SVPNCOOKIE={cval}", pin_sha256
     raise ValueError("Browser SSO sign-in did not return a VPN session cookie")
 
 
@@ -784,11 +910,27 @@ def connect_saml_session(existing):
     captured = {"id": ""}
 
     class CallbackHandler(http.server.BaseHTTPRequestHandler):
+        def _send_html(self, status_code, body):
+            self.send_response(status_code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
+            if len(self.path or "") > MAX_CALLBACK_PATH:
+                self._send_html(414, b"<!doctype html><html><body><p>URI too long.</p></body></html>")
+                return
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path not in ("", "/"):
+                self._send_html(404, b"<!doctype html><html><body><p>Not found.</p></body></html>")
+                return
             qs = urllib.parse.parse_qs(parsed.query)
             sid = (qs.get("id") or [""])[0].strip()
-            if sid:
+            if SAFE_SESSION_ID.match(sid):
                 captured["id"] = sid
                 done_event.set()
                 body = (
@@ -796,14 +938,9 @@ def connect_saml_session(existing):
                     b"<body style='font-family:sans-serif;padding:2rem;'>"
                     b"<h3>FortiVPN</h3><p>Sign-in received. You can close this tab.</p></body></html>"
                 )
-                self.send_response(200)
+                self._send_html(200, body)
             else:
-                body = b"<!doctype html><html><body><p>Missing session id.</p></body></html>"
-                self.send_response(400)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+                self._send_html(400, b"<!doctype html><html><body><p>Missing session id.</p></body></html>")
 
         def log_message(self, _fmt, *_args):
             pass
@@ -854,19 +991,9 @@ def connect_saml_session(existing):
             if remaining <= 0:
                 emit({"event": "done", "ok": False, "message": "Login timed out"})
                 return 2
-            ready, _, _ = select.select([sys.stdin], [], [], min(0.25, remaining))
-            if sys.stdin in ready:
-                line = sys.stdin.readline()
-                if not line:
-                    emit({"event": "done", "ok": False, "message": "Login canceled"})
-                    return 2
-                try:
-                    payload = json.loads(line)
-                except json.JSONDecodeError:
-                    payload = {"cancel": True}
-                if payload.get("cancel"):
-                    emit({"event": "done", "ok": False, "message": "Login canceled"})
-                    return 2
+            if stdin_cancel_requested():
+                emit({"event": "done", "ok": False, "message": "Login canceled"})
+                return 2
     finally:
         try:
             server.shutdown()
@@ -971,7 +1098,12 @@ def connect_password_session(existing):
             prompt = classify_openconnect_prompt(text[answered_at:])
             if prompt and prompt.get("event") == "cert_error":
                 cancel_pty(pid, fd)
-                emit({"event": "done", "ok": False, "message": "Server certificate could not be verified"})
+                msg = (
+                    "Server certificate does not match pinned SHA-256"
+                    if trusted_cert
+                    else "Server certificate could not be verified"
+                )
+                emit({"event": "done", "ok": False, "message": msg})
                 return 2
             if prompt and prompt["prompt"] != last_prompt:
                 last_prompt = prompt["prompt"]
@@ -1033,7 +1165,7 @@ def connect_password_session(existing):
         )
 
     scrubbed = text
-    for secret in (*sent_answers, cookie_val):
+    for secret in (*sent_answers, cookie_val, fingerprint):
         if secret:
             scrubbed = scrubbed.replace(secret, "")
     last_line = scrubbed.strip().splitlines()[-1] if scrubbed.strip() else "Login failed"
