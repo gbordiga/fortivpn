@@ -45,6 +45,29 @@ class ParserAndValidationTest(unittest.TestCase):
         self.assertIn("trusted-cert=" + "a" * 64, vpn_data)
         self.assertIn("otp-flags=2", vpn_data)
 
+    def test_validate_saml_profile(self):
+        cleaned, err = ctl.validate_profile({
+            "name": "corp-sso",
+            "authMode": "saml",
+            "gateway": "vpn.example.test:8443",
+            "username": "ignored",
+            "realm": "m365",
+            "trustedCert": "b" * 64,
+            "otp": True,
+        })
+        self.assertEqual(err, "")
+        self.assertEqual(cleaned["authMode"], "saml")
+        self.assertEqual(cleaned["username"], "")
+        self.assertFalse(cleaned["otp"])
+        vpn_data = ctl.build_vpn_data_string(cleaned)
+        self.assertIn("protocol=fortinet", vpn_data)
+        self.assertIn("gateway=vpn.example.test:8443", vpn_data)
+        self.assertIn("cookie-flags=2", vpn_data)
+        self.assertIn("gateway-flags=2", vpn_data)
+        self.assertIn("gwcert-flags=2", vpn_data)
+        self.assertIn("realm=m365", vpn_data)
+        self.assertIn("trusted-cert=" + "b" * 64, vpn_data)
+
     def test_validate_profile_rejects_bad_inputs(self):
         _, err = ctl.validate_profile({"name": "bad name", "gateway": "vpn.example.test"})
         self.assertIn("letters", err)
@@ -111,6 +134,54 @@ class HelperOperationsTest(unittest.TestCase):
         self.assertEqual(len(snap["profiles"]), 1)
         self.assertTrue(snap["profiles"][0]["otp"])
 
+    def test_snapshot_parses_openconnect_fortinet_saml(self):
+        old_find = ctl.find_binary
+        old_service = ctl.NM_FORTI_SERVICE
+        old_oc_service = ctl.NM_OPENCONNECT_SERVICE
+        old_run = ctl.run_nmcli
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_oc = Path(tmp) / "nm-openconnect-service.name"
+            fake_oc.write_text("[VPN Connection]\nname=openconnect\n", encoding="utf-8")
+            ctl.NM_FORTI_SERVICE = Path(tmp) / "missing-forti.name"
+            ctl.NM_OPENCONNECT_SERVICE = fake_oc
+            ctl.find_binary = lambda pref, name: f"/usr/bin/{name}" if name in ("nmcli", "openconnect") else ""
+
+            def fake_run(args, timeout=10):
+                if args[:3] == ["-t", "-f", "NAME,UUID,TYPE,ACTIVE,DEVICE"]:
+                    return 0, "corp-sso:uuid-sso:vpn:no:--\nother-oc:uuid-any:vpn:no:--\n", ""
+                if "uuid-sso" in args:
+                    return 0, (
+                        "connection.id:corp-sso\n"
+                        "connection.uuid:uuid-sso\n"
+                        "vpn.service-type:org.freedesktop.NetworkManager.openconnect\n"
+                        "vpn.data:protocol = fortinet, gateway = vpn.example.test\\:8443, realm = m365\n"
+                    ), ""
+                if "uuid-any" in args:
+                    return 0, (
+                        "connection.id:other-oc\n"
+                        "connection.uuid:uuid-any\n"
+                        "vpn.service-type:org.freedesktop.NetworkManager.openconnect\n"
+                        "vpn.data:protocol = anyconnect, gateway = cisco.example.test\n"
+                    ), ""
+                return 1, "", "unknown"
+
+            ctl.run_nmcli = fake_run
+            try:
+                snap = ctl.snapshot()
+            finally:
+                ctl.find_binary = old_find
+                ctl.NM_FORTI_SERVICE = old_service
+                ctl.NM_OPENCONNECT_SERVICE = old_oc_service
+                ctl.run_nmcli = old_run
+
+        self.assertTrue(snap["installed"])
+        self.assertTrue(snap["openconnectInstalled"])
+        self.assertEqual(len(snap["profiles"]), 1)
+        self.assertEqual(snap["profiles"][0]["name"], "corp-sso")
+        self.assertEqual(snap["profiles"][0]["authMode"], "saml")
+        self.assertEqual(snap["profiles"][0]["gateway"], "vpn.example.test:8443")
+        self.assertEqual(snap["profiles"][0]["realm"], "m365")
+
     def test_connect_session_interactive_prompts_and_cancel(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_nmcli = Path(tmp) / "nmcli"
@@ -141,7 +212,7 @@ class HelperOperationsTest(unittest.TestCase):
                 f'NMCLI = "{fake_nmcli}"',
             ).replace(
                 "def find_profile(name):",
-                'def find_profile(name):\n    return ({"name": name, "uuid": "uuid-1"}, {"installed": True, "connected": False})\n\ndef _orig_find_profile(name):',
+                'def find_profile(name):\n    return ({"name": name, "uuid": "uuid-1", "authMode": "password"}, {"installed": True, "nmcliInstalled": True, "pluginInstalled": True, "openfortivpnInstalled": True, "connected": False})\n\ndef _orig_find_profile(name):',
             )
             helper = Path(tmp) / "helper.py"
             helper.write_text(source, encoding="utf-8")

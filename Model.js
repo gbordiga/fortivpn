@@ -51,8 +51,12 @@ function profileMeta(profile) {
   var parts = []
   var gateway = plainText(profile.gateway, 96)
   if (gateway !== "") parts.push(gateway)
-  var user = plainText(profile.username, 48)
-  if (user !== "") parts.push(user)
+  if (profile.authMode === "saml") {
+    parts.push("SSO")
+  } else {
+    var user = plainText(profile.username, 48)
+    if (user !== "") parts.push(user)
+  }
   var realm = plainText(profile.realm, 48)
   if (realm !== "") parts.push(realm)
   return parts.join(" · ")
@@ -66,6 +70,11 @@ function errorKey(message) {
     "NetworkManager (nmcli) is not installed": "error.noNmcli",
     "networkmanager-fortisslvpn is not installed": "error.noPlugin",
     "openfortivpn is not installed": "error.noOpenfortivpn",
+    "networkmanager-openconnect is not installed": "error.noOpenconnect",
+    "Local SAML port 8020 is already in use": "error.samlPortBusy",
+    "Browser SSO sign-in did not return a VPN session cookie": "error.samlFailed",
+    "Server certificate does not match pinned SHA-256": "error.certMismatch",
+    "Server certificate could not be verified": "error.certVerify",
     "Unsafe connection name": "error.unsafeName",
     "Connection name is required": "error.nameRequired",
     "Connection name must use letters, digits, ., _, or -": "error.unsafeName",

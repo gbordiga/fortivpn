@@ -10,6 +10,8 @@ Passwords and OTP codes are never placed in JSON output, logs, or CLI argv.
 from __future__ import annotations
 
 import hashlib
+import http.client
+import http.server
 import json
 import os
 import pty
@@ -21,14 +23,21 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 NMCLI = "/usr/bin/nmcli"
 OPENFORTIVPN = "/usr/bin/openfortivpn"
+OPENCONNECT = "/usr/bin/openconnect"
 OPENSSL = "/usr/bin/openssl"
+XDG_OPEN = "/usr/bin/xdg-open"
 NM_FORTI_SERVICE = Path("/usr/lib/NetworkManager/VPN/nm-fortisslvpn-service.name")
+NM_OPENCONNECT_SERVICE = Path("/usr/lib/NetworkManager/VPN/nm-openconnect-service.name")
 FORTI_SERVICE_TYPE = "org.freedesktop.NetworkManager.fortisslvpn"
+OPENCONNECT_SERVICE_TYPE = "org.freedesktop.NetworkManager.openconnect"
+SAML_PORT = 8020
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 SAFE_USER = re.compile(r"^[A-Za-z0-9._@+-]{0,64}$")
@@ -218,20 +227,26 @@ def list_forti_profiles():
         if d_code != 0:
             continue
         details = parse_nmcli_show(d_out)
-        if details.get("vpn.service-type") != FORTI_SERVICE_TYPE:
-            continue
+        service_type = details.get("vpn.service-type", "")
         vpn_data = parse_vpn_data(details.get("vpn.data", ""))
+        if service_type == FORTI_SERVICE_TYPE:
+            auth_mode = "password"
+        elif service_type == OPENCONNECT_SERVICE_TYPE and vpn_data.get("protocol") == "fortinet":
+            auth_mode = "saml"
+        else:
+            continue
         gateway = clip(vpn_data.get("gateway", ""), 128)
-        username = clip(vpn_data.get("user", ""), 64)
+        username = clip(vpn_data.get("user", ""), 64) if auth_mode == "password" else ""
         realm = clip(vpn_data.get("realm", ""), 64)
         trusted_cert = str(vpn_data.get("trusted-cert", "")).strip().lower()
         if not SAFE_SHA256.match(trusted_cert):
             trusted_cert = ""
         otp_flags = str(vpn_data.get("otp-flags", "")).strip()
-        otp = otp_flags in ("1", "2")
+        otp = auth_mode == "password" and otp_flags in ("1", "2")
         profile = {
             "name": clip(name, 64),
             "uuid": clip(uuid, 64),
+            "authMode": auth_mode,
             "gateway": gateway,
             "username": username,
             "realm": realm,
@@ -282,13 +297,15 @@ def snapshot():
     nmcli_ok = bool(find_binary(NMCLI, "nmcli"))
     plugin_ok = NM_FORTI_SERVICE.is_file()
     openforti_ok = bool(find_binary(OPENFORTIVPN, "openfortivpn"))
-    installed = nmcli_ok and plugin_ok and openforti_ok
+    openconnect_ok = NM_OPENCONNECT_SERVICE.is_file() and bool(find_binary(OPENCONNECT, "openconnect"))
+    installed = nmcli_ok and ((plugin_ok and openforti_ok) or openconnect_ok)
     base = {
         "ok": True,
         "installed": installed,
         "nmcliInstalled": nmcli_ok,
         "pluginInstalled": plugin_ok,
         "openfortivpnInstalled": openforti_ok,
+        "openconnectInstalled": openconnect_ok,
         "connected": False,
         "connection": "",
         "gateway": "",
@@ -318,21 +335,25 @@ def snapshot():
     if active_info:
         base["connected"] = True
         base.update(active_info)
-    if not plugin_ok and not base["error"]:
-        base["error"] = "networkmanager-fortisslvpn is not installed"
-    elif not openforti_ok and not base["error"]:
-        base["error"] = "openfortivpn is not installed"
+    if not installed and not base["error"]:
+        if not plugin_ok:
+            base["error"] = "networkmanager-fortisslvpn is not installed"
+        elif not openforti_ok:
+            base["error"] = "openfortivpn is not installed"
     return base
 
 
 def validate_profile(payload):
     data = payload if isinstance(payload, dict) else {}
     name = str(data.get("name") or "").strip()
+    auth_mode = str(data.get("authMode") or "password").strip().lower()
+    if auth_mode not in ("password", "saml"):
+        auth_mode = "password"
     gateway_raw = str(data.get("gateway") or "").strip()
-    username = str(data.get("username") or "").strip()
+    username = "" if auth_mode == "saml" else str(data.get("username") or "").strip()
     realm = str(data.get("realm") or "").strip()
     trusted_cert = str(data.get("trustedCert") or "").strip().lower().replace(":", "")
-    otp = data.get("otp") is True
+    otp = (data.get("otp") is True) if auth_mode == "password" else False
 
     if not name:
         return None, "Connection name is required"
@@ -352,6 +373,7 @@ def validate_profile(payload):
 
     return {
         "name": name,
+        "authMode": auth_mode,
         "gateway": f"{host}:{port}",
         "username": username,
         "realm": realm,
@@ -361,6 +383,19 @@ def validate_profile(payload):
 
 
 def build_vpn_data_string(cleaned):
+    if cleaned.get("authMode") == "saml":
+        pairs = [
+            "protocol=fortinet",
+            f"gateway={cleaned['gateway']}",
+            "cookie-flags=2",
+            "gateway-flags=2",
+            "gwcert-flags=2",
+        ]
+        if cleaned["realm"]:
+            pairs.append(f"realm={cleaned['realm']}")
+        if cleaned["trustedCert"]:
+            pairs.append(f"trusted-cert={cleaned['trustedCert']}")
+        return ",".join(pairs)
     pairs = [
         f"gateway={cleaned['gateway']}",
         "password-flags=2",
@@ -376,6 +411,20 @@ def build_vpn_data_string(cleaned):
     return ",".join(pairs)
 
 
+def backend_error_for_mode(auth_mode, state):
+    if not state.get("nmcliInstalled"):
+        return "NetworkManager (nmcli) is not installed"
+    if auth_mode == "saml":
+        if not state.get("openconnectInstalled"):
+            return "networkmanager-openconnect is not installed"
+        return ""
+    if not state.get("pluginInstalled"):
+        return "networkmanager-fortisslvpn is not installed"
+    if not state.get("openfortivpnInstalled"):
+        return "openfortivpn is not installed"
+    return ""
+
+
 def find_profile(name):
     state = snapshot()
     for item in state.get("profiles") or []:
@@ -389,10 +438,12 @@ def add_connection(payload):
     if error:
         return {"ok": False, "message": error}
     existing, state = find_profile(cleaned["name"])
-    if not state.get("installed"):
-        return {"ok": False, "message": state.get("error") or "networkmanager-fortisslvpn is not installed"}
+    backend_err = backend_error_for_mode(cleaned["authMode"], state)
+    if backend_err:
+        return {"ok": False, "message": backend_err}
     if existing:
         return {"ok": False, "message": "That connection name already exists"}
+    vpn_type = "openconnect" if cleaned["authMode"] == "saml" else "fortisslvpn"
     args = [
         "connection",
         "add",
@@ -401,7 +452,7 @@ def add_connection(payload):
         "con-name",
         cleaned["name"],
         "vpn-type",
-        "fortisslvpn",
+        vpn_type,
         "vpn.data",
         build_vpn_data_string(cleaned),
     ]
@@ -416,12 +467,34 @@ def edit_connection(payload):
     if error:
         return {"ok": False, "message": error}
     existing, state = find_profile(cleaned["name"])
-    if not state.get("installed"):
-        return {"ok": False, "message": state.get("error") or "networkmanager-fortisslvpn is not installed"}
+    backend_err = backend_error_for_mode(cleaned["authMode"], state)
+    if backend_err:
+        return {"ok": False, "message": backend_err}
     if state.get("connected") and state.get("connection") == cleaned["name"]:
         return {"ok": False, "message": "Disconnect FortiVPN before changing a connection"}
     if not existing:
         return {"ok": False, "message": "That connection does not exist"}
+    if existing.get("authMode", "password") != cleaned["authMode"]:
+        del_code, del_out, del_err = run_nmcli(["connection", "delete", "uuid", existing["uuid"]], DISCONNECT_TIMEOUT)
+        if del_code != 0:
+            return {"ok": False, "message": clip(del_err or del_out or "Could not update the connection", 200)}
+        vpn_type = "openconnect" if cleaned["authMode"] == "saml" else "fortisslvpn"
+        args = [
+            "connection",
+            "add",
+            "type",
+            "vpn",
+            "con-name",
+            cleaned["name"],
+            "vpn-type",
+            vpn_type,
+            "vpn.data",
+            build_vpn_data_string(cleaned),
+        ]
+        code, out, err = run_nmcli(args, CMD_TIMEOUT)
+        if code != 0:
+            return {"ok": False, "message": clip(err or out or "Could not update the connection", 200)}
+        return {"ok": True, "message": "Connection updated"}
     args = [
         "connection",
         "modify",
@@ -572,19 +645,242 @@ def emit(payload):
     sys.stdout.flush()
 
 
+class ReusableHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def fetch_saml_cookie(gateway, session_id, trusted_cert=""):
+    host, port = split_gateway(gateway)
+    if not host:
+        raise ValueError("Invalid gateway address")
+    sid = str(session_id or "").strip()
+    if not sid or len(sid) > 512 or any(ord(ch) < 32 for ch in sid):
+        raise ValueError("Browser SSO sign-in did not return a VPN session cookie")
+    pinned = str(trusted_cert or "").strip().lower()
+    if pinned:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    else:
+        ctx = ssl.create_default_context()
+    try:
+        with socket.create_connection((host, int(port)), timeout=15) as raw_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
+                der = tls_sock.getpeercert(binary_form=True)
+                if not der:
+                    raise ValueError("Server certificate could not be verified")
+                digest = hashlib.sha256(der).hexdigest().lower()
+                if pinned and digest != pinned:
+                    raise ValueError("Server certificate does not match pinned SHA-256")
+                path = f"/remote/saml/auth_id?id={urllib.parse.quote(sid, safe='')}"
+                req = (
+                    f"GET {path} HTTP/1.1\r\n"
+                    f"Host: {host}:{port}\r\n"
+                    f"User-Agent: FortiVPN\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                tls_sock.sendall(req)
+                resp = http.client.HTTPResponse(tls_sock)
+                resp.begin()
+                set_cookies = resp.headers.get_all("Set-Cookie") or []
+                resp.read(4096)
+    except ssl.SSLCertVerificationError as exc:
+        raise ValueError("Server certificate could not be verified") from exc
+    except OSError as exc:
+        raise ValueError("Browser SSO sign-in did not return a VPN session cookie") from exc
+
+    for item in set_cookies:
+        token = str(item or "").split(";", 1)[0].strip()
+        if "=" not in token:
+            continue
+        cname, cval = token.split("=", 1)
+        if cname.strip() == "SVPNCOOKIE" and cval.strip():
+            return f"SVPNCOOKIE={cval.strip()}", digest
+    raise ValueError("Browser SSO sign-in did not return a VPN session cookie")
+
+
+def connect_saml_session(existing, state):
+    backend_err = backend_error_for_mode("saml", state)
+    if backend_err:
+        emit({"event": "done", "ok": False, "message": backend_err})
+        return 2
+    binary = find_binary(NMCLI, "nmcli")
+    if not binary:
+        emit({"event": "done", "ok": False, "message": "NetworkManager (nmcli) is not installed"})
+        return 2
+    host, port = split_gateway(existing.get("gateway", ""))
+    if not host:
+        emit({"event": "done", "ok": False, "message": "Invalid gateway address"})
+        return 2
+
+    done_event = threading.Event()
+    captured = {"id": ""}
+
+    class CallbackHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            sid = (qs.get("id") or [""])[0].strip()
+            if sid:
+                captured["id"] = sid
+                done_event.set()
+                body = (
+                    b"<!doctype html><html><head><meta charset='utf-8'><title>FortiVPN</title></head>"
+                    b"<body style='font-family:sans-serif;padding:2rem;'>"
+                    b"<h3>FortiVPN</h3><p>Sign-in received. You can close this tab.</p></body></html>"
+                )
+                self.send_response(200)
+            else:
+                body = b"<!doctype html><html><body><p>Missing session id.</p></body></html>"
+                self.send_response(400)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _fmt, *_args):
+            pass
+
+    try:
+        server = ReusableHTTPServer(("127.0.0.1", SAML_PORT), CallbackHandler)
+    except OSError:
+        emit({"event": "done", "ok": False, "message": "Local SAML port 8020 is already in use"})
+        return 2
+
+    server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
+    server_thread.start()
+
+    stop_flag = {"stopped": False}
+
+    def stop(_signum=None, _frame=None):
+        stop_flag["stopped"] = True
+        try:
+            server.shutdown()
+            server.server_close()
+        except OSError:
+            pass
+        raise SystemExit(1)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    saml_url = f"https://{host}:{port}/remote/saml/start?redirect=1"
+    realm = str(existing.get("realm") or "").strip()
+    if realm:
+        saml_url += f"&realm={urllib.parse.quote(realm, safe='')}"
+
+    emit({"event": "browser", "message": "Complete sign-in in your browser"})
+    xdg_bin = find_binary(XDG_OPEN, "xdg-open")
+    if xdg_bin:
+        try:
+            subprocess.Popen(
+                [xdg_bin, saml_url],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + LOGIN_TIMEOUT
+    try:
+        while not done_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                emit({"event": "done", "ok": False, "message": "Login timed out"})
+                return 2
+            ready, _, _ = select.select([sys.stdin], [], [], min(0.25, remaining))
+            if sys.stdin in ready:
+                line = sys.stdin.readline()
+                if not line:
+                    emit({"event": "done", "ok": False, "message": "Login canceled"})
+                    return 2
+                try:
+                    payload = json.loads(line)
+                except json.JSONDecodeError:
+                    payload = {"cancel": True}
+                if payload.get("cancel"):
+                    emit({"event": "done", "ok": False, "message": "Login canceled"})
+                    return 2
+    finally:
+        try:
+            server.shutdown()
+            server.server_close()
+        except OSError:
+            pass
+
+    session_id = captured["id"]
+    emit({"event": "status", "message": "Connecting"})
+    try:
+        cookie_pair, verified_sha256 = fetch_saml_cookie(
+            existing.get("gateway", ""),
+            session_id,
+            existing.get("trustedCert", ""),
+        )
+    except ValueError as exc:
+        emit({"event": "done", "ok": False, "message": clip(str(exc), 200)})
+        return 2
+
+    secrets_blob = (
+        f"vpn.secrets.gateway:{host}:{port}\n"
+        f"vpn.secrets.cookie:{cookie_pair}\n"
+        f"vpn.secrets.gwcert:sha256:{verified_sha256}\n"
+    ).encode("utf-8")
+
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, secrets_blob)
+    os.close(w_fd)
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    try:
+        proc = subprocess.run(
+            [binary, "connection", "up", "uuid", existing["uuid"], "passwd-file", f"/dev/fd/{r_fd}"],
+            pass_fds=(r_fd,),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        emit({"event": "done", "ok": False, "message": "Login timed out"})
+        return 2
+    except OSError as exc:
+        emit({"event": "done", "ok": False, "message": clip(str(exc), 200)})
+        return 2
+    finally:
+        try:
+            os.close(r_fd)
+        except OSError:
+            pass
+
+    if proc.returncode == 0:
+        emit({"event": "done", "ok": True, "message": "Connected"})
+        return 0
+    raw_err = (proc.stderr or proc.stdout or "Login failed").replace(cookie_pair, "").replace(session_id, "")
+    last_line = raw_err.strip().splitlines()[-1] if raw_err.strip() else "Login failed"
+    emit({"event": "done", "ok": False, "message": clip(last_line, 200) or "Login failed"})
+    return 2
+
+
 def connect_session(name):
     if not SAFE_NAME.match(name or ""):
         emit({"event": "done", "ok": False, "message": "Unsafe connection name"})
         return 2
     existing, state = find_profile(name)
-    if not state.get("installed"):
-        emit({"event": "done", "ok": False, "message": state.get("error") or "networkmanager-fortisslvpn is not installed"})
-        return 2
     if state.get("connected"):
         emit({"event": "done", "ok": False, "message": "Disconnect FortiVPN before starting another connection"})
         return 2
     if not existing:
         emit({"event": "done", "ok": False, "message": "That connection does not exist"})
+        return 2
+    if existing.get("authMode") == "saml":
+        return connect_saml_session(existing, state)
+    backend_err = backend_error_for_mode("password", state)
+    if backend_err:
+        emit({"event": "done", "ok": False, "message": backend_err})
         return 2
     binary = find_binary(NMCLI, "nmcli")
     if not binary:

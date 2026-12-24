@@ -15,6 +15,7 @@ Item {
   property bool nmcliInstalled: false
   property bool pluginInstalled: false
   property bool openfortivpnInstalled: false
+  property bool openconnectInstalled: false
   property bool connected: false
   property string connection: ""
   property string gateway: ""
@@ -38,6 +39,7 @@ Item {
   property bool lastErrorSticky: false
 
   property bool loginActive: false
+  property string loginInfo: ""
   property string loginKind: ""
   property string loginPrompt: ""
   property bool loginSecret: false
@@ -125,6 +127,7 @@ Item {
     nmcliInstalled = parsed.nmcliInstalled === true
     pluginInstalled = parsed.pluginInstalled === true
     openfortivpnInstalled = parsed.openfortivpnInstalled === true
+    openconnectInstalled = parsed.openconnectInstalled === true
     connected = parsed.connected === true
     if (_desired !== -1 && connected === (_desired === 1)) {
       _desired = -1
@@ -166,6 +169,7 @@ Item {
     connecting = true
     _desired = 1
     loginActive = true
+    loginInfo = ""
     loginKind = ""
     loginPrompt = ""
     loginSecret = false
@@ -189,6 +193,7 @@ Item {
     loginActive = false
     connecting = false
     _desired = -1
+    loginInfo = ""
     loginKind = ""
     loginPrompt = ""
     loginSecret = false
@@ -207,7 +212,16 @@ Item {
     var parsed = null
     try { parsed = JSON.parse(String(line || "")) } catch (error) { parsed = null }
     if (!parsed) return
-    if (parsed.event === "prompt") {
+    if (parsed.event === "browser") {
+      loginInfo = "browser"
+      loginKind = ""
+      loginPrompt = ""
+      loginSecret = false
+      loginActive = true
+    } else if (parsed.event === "status") {
+      if (loginInfo === "browser") loginInfo = ""
+    } else if (parsed.event === "prompt") {
+      loginInfo = ""
       loginKind = String(parsed.kind || "")
       loginPrompt = Model.plainText(parsed.prompt, 180)
       loginSecret = parsed.secret === true
@@ -222,6 +236,7 @@ Item {
     _loginSettled = true
     loginCancelWatchdog.stop()
     loginActive = false
+    loginInfo = ""
     loginKind = ""
     loginPrompt = ""
     loginSecret = false

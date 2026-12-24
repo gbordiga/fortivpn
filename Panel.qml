@@ -23,6 +23,7 @@ Panel {
   property bool formOpen: false
   property bool detailsOpen: false
   property string formMode: "add"
+  property string formAuthMode: "password"
   property string formName: ""
   property string formGateway: ""
   property string formUsername: ""
@@ -97,6 +98,7 @@ Panel {
     if (!forti.nmcliInstalled) pkgs.push("networkmanager")
     if (!forti.openfortivpnInstalled) pkgs.push("openfortivpn")
     if (!forti.pluginInstalled) pkgs.push("networkmanager-fortisslvpn")
+    if (!forti.openconnectInstalled) pkgs.push("networkmanager-openconnect")
     return pkgs.length > 0 ? ("yay -S --needed " + pkgs.join(" ")) : ""
   }
 
@@ -107,6 +109,7 @@ Panel {
   }
 
   function loginMessage() {
+    if (forti.loginInfo === "browser") return strings.t("login.browser")
     if (forti.loginKind === "password") return strings.t("login.password")
     if (forti.loginKind === "passcode") return strings.t("login.passcode")
     if (forti.loginKind === "username") return strings.t("login.username")
@@ -124,6 +127,7 @@ Panel {
       return
     }
     formMode = "add"
+    formAuthMode = "password"
     formOpen = true
     deleteArmed = false
     formName = ""
@@ -147,6 +151,7 @@ Panel {
       return
     }
     formMode = "edit"
+    formAuthMode = (profile.authMode === "saml") ? "saml" : "password"
     formOpen = true
     deleteArmed = false
     formName = String(profile.name || "")
@@ -174,6 +179,7 @@ Panel {
     if (forti.saving) return
     var fields = {
       name: formName,
+      authMode: formAuthMode,
       gateway: formGateway,
       username: formUsername,
       realm: formRealm,
@@ -719,6 +725,29 @@ Panel {
               fontFamily: root.fontFamily
             }
 
+            Row {
+              width: parent.width
+              spacing: Style.space(6)
+
+              Button {
+                text: strings.t("form.authPassword")
+                selected: root.formAuthMode === "password"
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                onClicked: root.formAuthMode = "password"
+              }
+
+              Button {
+                text: strings.t("form.authSaml")
+                selected: root.formAuthMode === "saml"
+                bordered: true
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                onClicked: root.formAuthMode = "saml"
+              }
+            }
+
             TextField {
               id: nameField
               width: parent.width
@@ -746,6 +775,7 @@ Panel {
             }
 
             TextField {
+              visible: root.formAuthMode === "password"
               width: parent.width
               text: root.formUsername
               placeholderText: strings.t("form.username")
@@ -847,6 +877,7 @@ Panel {
             }
 
             Row {
+              visible: root.formAuthMode === "password"
               width: parent.width
               spacing: Style.space(8)
 
