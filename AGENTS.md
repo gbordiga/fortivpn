@@ -42,4 +42,16 @@ When working on an Omarchy machine, also run:
 ```sh
 omarchy plugin validate "$PLUGIN_DIR"
 /usr/lib/qt6/bin/qmllint -I "${OMARCHY_PATH:-/usr/share/omarchy}/shell" "$PLUGIN_DIR"/*.qml
+omarchy-shell shell rescanPlugins && omarchy plugin list --json
 ```
+
+## Releases
+
+- Versioning follows SemVer in `manifest.json` (`"version"`). Do not maintain a separate `CHANGELOG.md`; put concise notes directly in the GitHub Release.
+- For each release:
+  1. Ensure `"version"` in `manifest.json` matches the release version.
+  2. Commit and push to `master`; wait for `.github/workflows/test.yml` to pass.
+  3. Create an annotated tag matching the manifest version (`git tag -a vX.Y.Z -m "forti-vpn-panel vX.Y.Z"`) and push it.
+  4. Publish a GitHub Release `vX.Y.Z` with short bullet notes, including the tested `openconnect` / `networkmanager-openconnect` versions.
+- Do not move a published `vX.Y.Z` tag.
+- To submit or update the verified snapshot on `plugins.omarchy.org`, use the **Plugin verification** issue form on `omacom/omarchy-plugin-marketplace` with the exact full 40-character commit SHA.
