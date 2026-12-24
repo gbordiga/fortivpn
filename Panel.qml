@@ -65,7 +65,7 @@ Panel {
   readonly property color urgent: barHost ? barHost.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property color iconColor: active ? foreground : dim
-  readonly property color barIconColor: active ? barForeground : Qt.darker(barForeground, 1.55)
+  readonly property color barIconColor: barForeground
   readonly property string fontFamily: barHost ? barHost.fontFamily : styleFont.family
   readonly property bool headerHasCursor: cursorActive && focusSection === "header" && installed
   readonly property bool detailsHasCursor: cursorActive && focusSection === "details" && active
@@ -674,9 +674,8 @@ Panel {
         Text {
           anchors.centerIn: parent
           textFormat: Text.PlainText
-          text: "󰦝"
+          text: root.active ? "󰦝" : "󰳌"
           color: root.barIconColor
-          opacity: root.active ? 1.0 : 0.62
           font.family: root.fontFamily
           font.pixelSize: button.iconSize
         }
@@ -770,7 +769,7 @@ Panel {
               iconComponent: Component {
                 Text {
                   textFormat: Text.PlainText
-                  text: "󰦝"
+                  text: root.active ? "󰦝" : "󰳌"
                   color: root.iconColor
                   font.family: root.fontFamily
                   font.pixelSize: root.styleFont.display
