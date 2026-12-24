@@ -167,7 +167,7 @@ Item {
     loginCancelWatchdog.stop()
     settleTimer.stop()
     connecting = true
-    _desired = 1
+    _desired = -1
     loginActive = true
     loginInfo = ""
     loginKind = ""

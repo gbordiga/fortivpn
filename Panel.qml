@@ -70,6 +70,7 @@ Panel {
 
   readonly property string tooltipText: {
     if (!installed && (preview || (forti.statusReady && forti.statusOk))) return strings.t("tooltip.missing")
+    if ((forti.connecting || forti.loginActive) && !preview) return strings.t("meta.connecting")
     if (active && connection !== "") return strings.t("tooltip.connected").arg(connection)
     if (active) return strings.t("meta.connectedSimple")
     return strings.t("tooltip.disconnected")
@@ -77,7 +78,7 @@ Panel {
 
   readonly property string heroMeta: {
     if (!installed && !preview && forti.statusReady && forti.statusOk) return strings.t("meta.missing")
-    if (forti.connecting && !preview) return strings.t("meta.connecting")
+    if ((forti.connecting || forti.loginActive) && !preview) return strings.t("meta.connecting")
     if (active && connection !== "") return strings.t("meta.connected").arg(connection)
     if (active) return strings.t("meta.connectedSimple")
     return strings.t("meta.disconnected")
