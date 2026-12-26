@@ -68,6 +68,7 @@ class ParserAndValidationTest(unittest.TestCase):
         self.assertEqual(ctl.split_gateway("bad host"), ("", ""))
         self.assertEqual(ctl.split_gateway("[::1]:443"), ("", ""))
         self.assertEqual(ctl.split_gateway("vpn.example.test;id"), ("", ""))
+        self.assertEqual(ctl.split_gateway("vpn.example.test:²"), ("", ""))
 
     def test_validate_password_profile(self):
         cleaned, err = ctl.validate_profile({
@@ -163,6 +164,14 @@ class ParserAndValidationTest(unittest.TestCase):
         self.assertEqual(ctl.classify_openconnect_prompt("Challenge:")["kind"], "passcode")
         self.assertEqual(ctl.classify_openconnect_prompt("Enter 'yes' to accept")["event"], "cert_error")
         self.assertEqual(ctl.classify_openconnect_prompt("Server certificate verify failed: signer not found")["event"], "cert_error")
+
+    def test_password_auth_rejects_oversized_secrets_and_multiline_answers(self):
+        long_cookie = "x" * (ctl.MAX_COOKIE_LEN + 1)
+        long_pin = "x" * (ctl.MAX_GWCERT_LEN + 1)
+        self.assertEqual(ctl.parse_openconnect_auth_output(f"COOKIE='SVPNCOOKIE={long_cookie}'")["COOKIE"], "")
+        self.assertEqual(ctl.parse_openconnect_auth_output(f"FINGERPRINT='{long_pin}'")["FINGERPRINT"], "")
+        self.assertIsNone(ctl.SAFE_ANSWER.fullmatch("ada\nnext"))
+        self.assertIsNone(ctl.SAFE_ANSWER.fullmatch("ada\r"))
 
     def test_clip_strips_markup_and_controls(self):
         self.assertEqual(ctl.clip("<img src='https://example.invalid/x'>hello<b>world</b>\x00\n!"), "helloworld !")
@@ -640,6 +649,63 @@ class HelperOperationsTest(unittest.TestCase):
             ctl.find_binary = old_find
         self.assertEqual(rc, 2)
         self.assertEqual(emitted[-1], {"event": "done", "ok": False, "message": "Login failed"})
+    def test_activation_with_full_pipe_handles_transfer_cancel_and_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_nmcli = Path(tmp) / "nmcli"
+            fake_nmcli.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys, time\n"
+                "mode = os.environ['FORTIVPN_TEST_READER']\n"
+                "if mode in ('read', 'diagnostic'):\n"
+                "    with open(sys.argv[-1]) as pipe:\n"
+                "        data = pipe.read()\n"
+                f"    assert data.splitlines()[1] == 'vpn.secrets.cookie:SVPNCOOKIE=' + 'x' * {ctl.MAX_COOKIE_LEN}\n"
+                "    if mode == 'diagnostic':\n"
+                "        print('Login failed for ' + data.splitlines()[1].partition('=')[2], file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "else:\n"
+                "    time.sleep(8)\n",
+                encoding="utf-8",
+            )
+            fake_nmcli.chmod(0o755)
+            runner = (
+                "import fcntl, os, runpy\n"
+                f"scope = runpy.run_path({str(ROOT / 'fortivpn-ctl.py')!r})\n"
+                "activate = scope['activate_openconnect_with_cookie']\n"
+                f"activate.__globals__.update(NMCLI={str(fake_nmcli)!r}, ACTIVATE_TIMEOUT=0.8)\n"
+                "original_pipe = os.pipe\n"
+                "def small_pipe():\n"
+                "    rfd, wfd = original_pipe()\n"
+                "    fcntl.fcntl(wfd, fcntl.F_SETPIPE_SZ, 4096)\n"
+                "    return rfd, wfd\n"
+                "os.pipe = small_pipe\n"
+                f"cookie = 'SVPNCOOKIE=' + 'x' * {ctl.MAX_COOKIE_LEN}\n"
+                "raise SystemExit(activate('uuid-1', 'vpn.example.test:443', cookie, 'pin-sha256:abc'))\n"
+            )
+            for mode, payload, expected in (
+                ("read", "", "Connected"),
+                ("diagnostic", "", "Login failed for"),
+                ("wait", '{"cancel": true}\n', "Login canceled"),
+                ("wait", '{"answer":', "Login timed out"),
+            ):
+                with self.subTest(mode=mode, expected=expected):
+                    with subprocess.Popen(
+                        ["python3", "-c", runner],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True, env={**os.environ, "FORTIVPN_TEST_READER": mode},
+                    ) as proc:
+                        try:
+                            if payload:
+                                proc.stdin.write(payload)
+                                proc.stdin.flush()
+                            proc.wait(timeout=4)
+                            result = json.loads(proc.stdout.read())
+                            self.assertEqual(result["message"], expected)
+                            self.assertEqual(proc.returncode, 0 if expected == "Connected" else 2)
+                            self.assertEqual(proc.stderr.read(), "")
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill()
 
 
 class TranslationAndQmlSafetyTest(unittest.TestCase):

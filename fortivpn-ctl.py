@@ -45,9 +45,9 @@ SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 SAFE_USER = re.compile(r"^[A-Za-z0-9._@+-]{0,64}$")
 SAFE_REALM = re.compile(r"^[A-Za-z0-9._ -]{0,64}$")
 SAFE_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
-SAFE_ANSWER = re.compile(r"^[^\x00-\x08\x0b\x0c\x0e-\x1f]{0,128}$")
+SAFE_ANSWER = re.compile(r"[^\x00-\x08\x0a-\x1f\x7f]{0,128}")
 SAFE_SESSION_ID = re.compile(r"^[\x21-\x7e]{1,512}$")
-SAFE_SECRET_LINE = re.compile(r"^[^\x00-\x1f\x7f]+$")
+SAFE_SECRET_LINE = re.compile(r"[ -~]+")
 HOSTNAME = re.compile(
     r"^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
     r"(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$"
@@ -62,6 +62,10 @@ MAX_TEXT = 160
 MAX_PROFILES = 32
 MAX_OUTPUT = 65536
 MAX_CALLBACK_PATH = 2048
+MAX_COOKIE_LEN = 4096
+MAX_GWCERT_LEN = 256
+MAX_SECRETS_BLOB = 8192
+VPN_COOKIE_PREFIX = "SVPNCOOKIE="
 CMD_TIMEOUT = 10
 DISCONNECT_TIMEOUT = 20
 ACTIVATE_TIMEOUT = 35
@@ -104,7 +108,7 @@ def split_gateway(value):
         host, port = text.split(":", 1)
     elif ":" in text:
         return "", ""
-    if not port.isdigit() or not (1 <= int(port) <= 65535):
+    if not (port.isascii() and port.isdigit() and len(port) <= 5 and 1 <= int(port) <= 65535):
         return "", ""
     if valid_ipv4(host) or HOSTNAME.match(host):
         return host, port
@@ -693,6 +697,35 @@ def stdin_cancel_requested():
     return bool(payload.get("cancel"))
 
 
+class LoginInput:
+    """Keep partial UI messages from blocking the login deadlines."""
+
+    def __init__(self):
+        self.fd = sys.stdin.fileno()
+        self.pending = b""
+
+    def has_line(self):
+        return b"\n" in self.pending
+
+    def read(self):
+        if not self.has_line():
+            chunk = os.read(self.fd, 4096)
+            if not chunk:
+                return {"cancel": True}
+            self.pending += chunk
+        line, newline, remaining = self.pending.partition(b"\n")
+        if len(line) > 4096:
+            return {"cancel": True}
+        if not newline:
+            return {}
+        self.pending = remaining
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            payload = None
+        return payload if isinstance(payload, dict) else {"cancel": True}
+
+
 def terminate_proc(proc):
     if proc.poll() is not None:
         return
@@ -710,75 +743,115 @@ def terminate_proc(proc):
             pass
 
 
-def activate_openconnect_with_cookie(uuid, gateway, cookie_pair, gwcert, scrub_values=()):
+def activate_openconnect_with_cookie(uuid, gateway, cookie_pair, gwcert, scrub_values=(), login_input=None):
     binary = find_binary(NMCLI, "nmcli")
     if not binary:
         emit({"event": "done", "ok": False, "message": "NetworkManager (nmcli) is not installed"})
         return 2
-    for field in (gateway, cookie_pair, gwcert):
-        if not field or not SAFE_SECRET_LINE.match(field):
-            emit({"event": "done", "ok": False, "message": "Login failed"})
-            return 2
+    host, port = split_gateway(gateway)
+    cookie = cookie_pair.removeprefix(VPN_COOKIE_PREFIX)
+    if not (
+        host
+        and cookie_pair.startswith(VPN_COOKIE_PREFIX)
+        and valid_secret(cookie, MAX_COOKIE_LEN)
+        and valid_secret(gwcert, MAX_GWCERT_LEN)
+    ):
+        emit({"event": "done", "ok": False, "message": "Login failed"})
+        return 2
 
     secrets_blob = (
-        f"vpn.secrets.gateway:{gateway}\n"
+        f"vpn.secrets.gateway:{host}:{port}\n"
         f"vpn.secrets.cookie:{cookie_pair}\n"
         f"vpn.secrets.gwcert:{gwcert}\n"
-    ).encode("utf-8")
+    ).encode("ascii")
+    if len(secrets_blob) > MAX_SECRETS_BLOB:
+        emit({"event": "done", "ok": False, "message": "Login failed"})
+        return 2
+    pending = memoryview(secrets_blob)
 
-    r_fd, w_fd = os.pipe()
-    os.write(w_fd, secrets_blob)
-    os.close(w_fd)
     env = os.environ.copy()
     env["LC_ALL"] = "C"
     env["LANG"] = "C"
+    r_fd = w_fd = None
     proc = None
+    output = bytearray()
+    login_input = login_input or LoginInput()
+    deadline = time.monotonic() + ACTIVATE_TIMEOUT
     try:
+        r_fd, w_fd = os.pipe()
+        os.set_blocking(w_fd, False)
         proc = subprocess.Popen(
             [binary, "connection", "up", "uuid", uuid, "passwd-file", f"/dev/fd/{r_fd}"],
             pass_fds=(r_fd,),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            stderr=subprocess.STDOUT,
             env=env,
         )
-    except OSError as exc:
         os.close(r_fd)
-        emit({"event": "done", "ok": False, "message": clip(str(exc), 200)})
-        return 2
-    finally:
-        if proc is not None:
-            try:
-                os.close(r_fd)
-            except OSError:
-                pass
-
-    deadline = time.monotonic() + ACTIVATE_TIMEOUT
-    try:
-        while proc.poll() is None:
-            if time.monotonic() >= deadline:
-                terminate_proc(proc)
+        r_fd = None
+        while proc.poll() is None or not proc.stdout.closed:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 emit({"event": "done", "ok": False, "message": "Login timed out"})
                 return 2
-            if stdin_cancel_requested():
-                terminate_proc(proc)
-                emit({"event": "done", "ok": False, "message": "Login canceled"})
-                return 2
-        stdout, stderr = proc.communicate(timeout=2)
-    except subprocess.TimeoutExpired:
-        terminate_proc(proc)
-        emit({"event": "done", "ok": False, "message": "Login timed out"})
+            readers = [login_input.fd]
+            if not proc.stdout.closed:
+                readers.append(proc.stdout)
+            writers = [w_fd] if w_fd is not None and proc.returncode is None else []
+            delay = 0 if login_input.has_line() else min(0.2, remaining)
+            readable, writable, _ = select.select(readers, writers, [], delay)
+            if login_input.has_line() or login_input.fd in readable:
+                if login_input.read().get("cancel"):
+                    emit({"event": "done", "ok": False, "message": "Login canceled"})
+                    return 2
+            if w_fd in writable:
+                try:
+                    pending = pending[os.write(w_fd, pending):]
+                except BlockingIOError:
+                    pass
+                except BrokenPipeError:
+                    # Preserve the child's diagnostic if it exited before reading.
+                    os.close(w_fd)
+                    w_fd = None
+                if w_fd is not None and not pending:
+                    os.close(w_fd)
+                    w_fd = None
+            if proc.stdout in readable:
+                chunk = os.read(proc.stdout.fileno(), 8192)
+                if not chunk:
+                    proc.stdout.close()
+                elif len(output) <= MAX_OUTPUT:
+                    output.extend(chunk)
+    except OSError:
+        emit({"event": "done", "ok": False, "message": "Login failed"})
         return 2
+    finally:
+        for fd in (r_fd, w_fd):
+            if fd is not None:
+                os.close(fd)
+        if proc is not None:
+            proc.stdout.close()
+            terminate_proc(proc)
 
-    if proc.returncode == 0:
+    if proc.returncode == 0 and not pending:
         emit({"event": "done", "ok": True, "message": "Connected"})
         return 0
-    raw_err = stderr or stdout or "Login failed"
-    for val in (cookie_pair, gwcert, *scrub_values):
-        if val:
-            raw_err = raw_err.replace(val, "")
+    raw_err = strip_term(output.decode("utf-8", "replace")) if len(output) <= MAX_OUTPUT else ""
+    raw_err = redact_login_text(raw_err, (cookie_pair, cookie, gwcert, *scrub_values))
     emit({"event": "done", "ok": False, "message": normalize_nmcli_error(raw_err, "Login failed")})
     return 2
+
+
+def valid_secret(value, limit):
+    return 0 < len(value) <= limit and SAFE_SECRET_LINE.fullmatch(value) is not None
+
+
+def redact_login_text(text, values):
+    for value in values:
+        if value:
+            text = text.replace(value, "")
+    return text
 
 
 def parse_openconnect_auth_output(text):
@@ -792,9 +865,12 @@ def parse_openconnect_auth_output(text):
                 raw_val = line[len(prefix) :].strip()
                 try:
                     parts = shlex.split(raw_val)
-                    values[key] = parts[0] if parts else raw_val.strip("'\"")
                 except ValueError:
-                    values[key] = raw_val.strip("'\"")
+                    parts = []
+                value = parts[0] if len(parts) == 1 else ""
+                checked = value.removeprefix(VPN_COOKIE_PREFIX) if key == "COOKIE" else value
+                limit = MAX_COOKIE_LEN if key == "COOKIE" else MAX_GWCERT_LEN
+                values[key] = value if valid_secret(checked, limit) else ""
     return values
 
 
@@ -850,10 +926,12 @@ def fetch_saml_cookie(gateway, session_id, trusted_cert=""):
     host, port = split_gateway(gateway)
     if not host:
         raise ValueError("Invalid gateway address")
-    sid = str(session_id or "").strip()
-    if not SAFE_SESSION_ID.match(sid):
+    sid = str(session_id or "")
+    if not SAFE_SESSION_ID.fullmatch(sid):
         raise ValueError("Browser SSO sign-in did not return a VPN session cookie")
     pinned = str(trusted_cert or "").strip().lower()
+    if pinned and not SAFE_SHA256.fullmatch(pinned):
+        raise ValueError("Pinned certificate must be a 64-character SHA-256 hex digest")
     ctx = make_tls_context(verify=not bool(pinned))
     try:
         with socket.create_connection((host, int(port)), timeout=15) as raw_sock:
@@ -875,10 +953,9 @@ def fetch_saml_cookie(gateway, session_id, trusted_cert=""):
                     f"Connection: close\r\n\r\n"
                 ).encode("ascii")
                 tls_sock.sendall(req)
-                resp = http.client.HTTPResponse(tls_sock)
-                resp.begin()
-                set_cookies = resp.headers.get_all("Set-Cookie") or []
-                resp.read(4096)
+                with http.client.HTTPResponse(tls_sock) as resp:
+                    resp.begin()
+                    set_cookies = resp.headers.get_all("Set-Cookie") or []
     except ssl.SSLCertVerificationError as exc:
         raise ValueError("Server certificate could not be verified") from exc
     except (OSError, http.client.HTTPException) as exc:
@@ -892,11 +969,10 @@ def fetch_saml_cookie(gateway, session_id, trusted_cert=""):
         cval = cval.strip()
         if (
             cname.strip() == "SVPNCOOKIE"
-            and cval
             and cval not in ("0", "deleted")
-            and SAFE_SECRET_LINE.match(cval)
+            and valid_secret(cval, MAX_COOKIE_LEN)
         ):
-            return f"SVPNCOOKIE={cval}", pin_sha256
+            return VPN_COOKIE_PREFIX + cval, pin_sha256
     raise ValueError("Browser SSO sign-in did not return a VPN session cookie")
 
 
@@ -1050,6 +1126,7 @@ def connect_password_session(existing):
         cmd.append(f"--servercert={pinned_spki}")
     cmd.append(f"https://{host}:{port}")
 
+    login_input = LoginInput()
     pid, fd = pty.fork()
     if pid == 0:
         env = os.environ.copy()
@@ -1062,88 +1139,77 @@ def connect_password_session(existing):
             os._exit(127)
 
     output = bytearray()
+    prompt_output = bytearray()
+    truncated = False
     sent_answers = []
-
-    def stop(_signum=None, _frame=None):
-        cancel_pty(pid, fd)
-        raise SystemExit(1)
-
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-
     deadline = time.monotonic() + LOGIN_TIMEOUT
-    answered_at = 0
     last_prompt = ""
     status = None
-    emit({"event": "status", "message": "Connecting"})
+    pty_open = True
     try:
+        emit({"event": "status", "message": "Connecting"})
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                cancel_pty(pid, fd)
                 emit({"event": "done", "ok": False, "message": "Login timed out"})
                 return 2
-            ready, _, _ = select.select([fd, sys.stdin], [], [], min(0.25, remaining))
+            readers = [login_input.fd, fd] if pty_open else [login_input.fd]
+            delay = 0 if login_input.has_line() else min(0.25, remaining)
+            ready, _, _ = select.select(readers, [], [], delay)
             if fd in ready:
                 try:
                     chunk = os.read(fd, 8192)
                 except OSError:
                     chunk = b""
-                if not chunk:
-                    break
-                output.extend(chunk)
-                if len(output) > MAX_OUTPUT:
-                    output = output[-MAX_OUTPUT:]
-            text = strip_term(bytes(output).decode("utf-8", "replace"))
-            prompt = classify_openconnect_prompt(text[answered_at:])
-            if prompt and prompt.get("event") == "cert_error":
-                cancel_pty(pid, fd)
-                msg = (
-                    "Server certificate does not match pinned SHA-256"
-                    if trusted_cert
-                    else "Server certificate could not be verified"
-                )
-                emit({"event": "done", "ok": False, "message": msg})
-                return 2
-            if prompt and prompt["prompt"] != last_prompt:
-                last_prompt = prompt["prompt"]
-                emit(prompt)
-                deadline = time.monotonic() + LOGIN_TIMEOUT
-            if sys.stdin in ready:
-                line = sys.stdin.readline()
-                if not line:
-                    cancel_pty(pid, fd)
-                    emit({"event": "done", "ok": False, "message": "Login canceled"})
-                    return 2
-                try:
-                    payload = json.loads(line)
-                except json.JSONDecodeError:
-                    payload = {"cancel": True}
+                pty_open = bool(chunk)
+                if pty_open:
+                    output.extend(chunk)
+                    prompt_output.extend(chunk)
+                    if len(output) > MAX_OUTPUT:
+                        truncated = True
+                        del output[:-MAX_OUTPUT]
+                    del prompt_output[:-MAX_OUTPUT]
+                    prompt = classify_openconnect_prompt(strip_term(prompt_output.decode("utf-8", "replace")))
+                    if prompt and prompt["event"] == "cert_error":
+                        msg = (
+                            "Server certificate does not match pinned SHA-256"
+                            if trusted_cert
+                            else "Server certificate could not be verified"
+                        )
+                        emit({"event": "done", "ok": False, "message": msg})
+                        return 2
+                    if prompt and prompt["prompt"] != last_prompt:
+                        last_prompt = prompt.pop("prompt")
+                        emit(prompt)
+                        deadline = time.monotonic() + LOGIN_TIMEOUT
+            if login_input.has_line() or login_input.fd in ready:
+                payload = login_input.read()
                 if payload.get("cancel"):
-                    cancel_pty(pid, fd)
                     emit({"event": "done", "ok": False, "message": "Login canceled"})
                     return 2
-                answer = str(payload.get("answer") or "")
-                if not SAFE_ANSWER.match(answer):
-                    cancel_pty(pid, fd)
-                    emit({"event": "done", "ok": False, "message": "Login answer contains unsupported characters"})
-                    return 2
-                if answer:
-                    sent_answers.append(answer)
-                os.write(fd, (answer + "\n").encode("utf-8"))
-                answered_at = len(text)
-                last_prompt = ""
-                deadline = time.monotonic() + LOGIN_TIMEOUT
-            waited = os.waitpid(pid, os.WNOHANG)
-            if waited[0]:
-                status = waited[1]
-                break
-        if status is None:
-            try:
-                _, status = os.waitpid(pid, 0)
-            except ChildProcessError:
-                status = None
+                if "answer" in payload and pty_open:
+                    answer = payload["answer"]
+                    if not isinstance(answer, str) or not SAFE_ANSWER.fullmatch(answer):
+                        emit({"event": "done", "ok": False, "message": "Login answer contains unsupported characters"})
+                        return 2
+                    try:
+                        os.write(fd, (answer + "\n").encode("utf-8"))
+                    except (OSError, UnicodeError):
+                        emit({"event": "done", "ok": False, "message": "Login failed"})
+                        return 2
+                    if answer:
+                        sent_answers.append(answer)
+                    prompt_output.clear()
+                    last_prompt = ""
+                    deadline = time.monotonic() + LOGIN_TIMEOUT
+            if not pty_open:
+                waited = os.waitpid(pid, os.WNOHANG)
+                if waited[0]:
+                    status = waited[1]
+                    break
     finally:
+        if status is None:
+            cancel_pty(pid, fd)
         try:
             os.close(fd)
         except OSError:
@@ -1155,19 +1221,19 @@ def connect_password_session(existing):
     cookie_val = parsed.get("COOKIE", "")
     fingerprint = parsed.get("FINGERPRINT", "") or pinned_spki
     if exit_ok and cookie_val:
-        cookie_pair = cookie_val if cookie_val.startswith("SVPNCOOKIE=") else f"SVPNCOOKIE={cookie_val}"
+        cookie_pair = VPN_COOKIE_PREFIX + cookie_val.removeprefix(VPN_COOKIE_PREFIX)
         return activate_openconnect_with_cookie(
             existing["uuid"],
             f"{host}:{port}",
             cookie_pair,
             fingerprint,
             scrub_values=tuple(sent_answers),
+            login_input=login_input,
         )
 
-    scrubbed = text
-    for secret in (*sent_answers, cookie_val, fingerprint):
-        if secret:
-            scrubbed = scrubbed.replace(secret, "")
+    scrubbed = ""
+    if not truncated and "COOKIE" not in parsed:
+        scrubbed = redact_login_text(text, (*sent_answers, fingerprint))
     last_line = scrubbed.strip().splitlines()[-1] if scrubbed.strip() else "Login failed"
     emit({"event": "done", "ok": False, "message": clip(last_line, 200) or "Login failed"})
     return 2
@@ -1199,6 +1265,10 @@ def read_json_line():
     return json.loads(raw)
 
 
+def stop_login(_signum, _frame):
+    raise SystemExit(1)
+
+
 def main(argv):
     command = argv[1] if len(argv) > 1 else "status"
     if command == "status":
@@ -1210,6 +1280,8 @@ def main(argv):
         emit(res)
         return 0 if res.get("ok") else 2
     if command in ("connect", "connect-session"):
+        signal.signal(signal.SIGTERM, stop_login)
+        signal.signal(signal.SIGINT, stop_login)
         name = argv[2] if len(argv) > 2 else ""
         return connect_session(name)
     if command == "add":
