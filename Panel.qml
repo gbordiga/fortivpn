@@ -459,7 +459,7 @@ Panel {
     function onProfilesChanged() { root.ensureCursor() }
     function onSaveFinished(ok, kind) {
       if (ok && (kind === "add" || kind === "edit")) {
-        root.forti.cancelProbe()
+        forti.cancelProbe()
         root.closeForm()
       } else if (!ok) {
         Qt.callLater(function() {
