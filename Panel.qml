@@ -34,6 +34,9 @@ Panel {
   property string formGateway: ""
   property string formUsername: ""
   property string formRealm: ""
+  property string formDnsSearch: ""
+  property string formDnsPriority: ""
+  property var formOriginalDns: ({ search: "", priority: "" })
   property string formTrustedCert: ""
   property bool deleteArmed: false
   property string loginAnswer: ""
@@ -317,6 +320,9 @@ Panel {
     formGateway = ""
     formUsername = ""
     formRealm = ""
+    formDnsSearch = ""
+    formDnsPriority = ""
+    formOriginalDns = { search: "", priority: "" }
     formTrustedCert = ""
     forti.cancelProbe()
     forti.clearActionError()
@@ -341,6 +347,9 @@ Panel {
     formGateway = String(profile.gateway || "")
     formUsername = String(profile.username || "")
     formRealm = String(profile.realm || "")
+    formDnsSearch = String(profile.dnsSearch || "")
+    formDnsPriority = profile.dnsPriority === "0" ? "" : String(profile.dnsPriority || "")
+    formOriginalDns = { search: formDnsSearch, priority: formDnsPriority }
     formTrustedCert = String(profile.trustedCert || "")
     forti.cancelProbe()
     forti.clearActionError()
@@ -372,6 +381,8 @@ Panel {
       realm: formRealm,
       trustedCert: formTrustedCert
     }
+    if (formDnsSearch !== formOriginalDns.search) fields.dnsSearch = formDnsSearch
+    if (formDnsPriority !== formOriginalDns.priority) fields.dnsPriority = formDnsPriority
     if (formMode === "edit") forti.editProfile(fields)
     else forti.addProfile(fields)
   }
@@ -1201,6 +1212,34 @@ Panel {
               foreground: root.foreground
               font.family: root.fontFamily
               onTextChanged: root.formRealm = text
+              Keys.onReturnPressed: dnsSearchField.forceActiveFocus()
+              Keys.onEscapePressed: root.dismissForm()
+            }
+
+            TextField {
+              id: dnsSearchField
+              width: parent.width
+              enabled: !forti.saving
+              text: root.formDnsSearch
+              placeholderText: strings.t("form.dnsSearch")
+              Accessible.name: strings.t("form.dnsSearch")
+              foreground: root.foreground
+              font.family: root.fontFamily
+              onTextChanged: root.formDnsSearch = text
+              Keys.onReturnPressed: dnsPriorityField.forceActiveFocus()
+              Keys.onEscapePressed: root.dismissForm()
+            }
+
+            TextField {
+              id: dnsPriorityField
+              width: parent.width
+              enabled: !forti.saving
+              text: root.formDnsPriority
+              placeholderText: strings.t("form.dnsPriority")
+              Accessible.name: strings.t("form.dnsPriority")
+              foreground: root.foreground
+              font.family: root.fontFamily
+              onTextChanged: root.formDnsPriority = text
               Keys.onReturnPressed: trustedCertField.forceActiveFocus()
               Keys.onEscapePressed: root.dismissForm()
             }

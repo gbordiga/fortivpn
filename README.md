@@ -42,6 +42,7 @@ omarchy bar put io.github.gbordiga.forti-vpn-panel --section right
 - **Right click**: connect (single profile) or disconnect / cancel active login
 - **Middle click**: refresh VPN status
 - **Browser SSO**: FortiVPN reopens after sign-in. Select the number shown on the FortiVPN page in your browser. Use **Cancel** or **Esc** in the panel to stop the pending sign-in.
+- **Split DNS**: In the connection form, set DNS domains such as `~office.example.test` and an optional IPv4 DNS priority. A leading `~` routes that domain to the VPN resolver without appending it to short hostnames.
 - **Polling**: checks NetworkManager status every `refreshIntervalSec` seconds (default `15`, minimum `5`), and every `2` seconds while the panel is open or connecting.
 
 ## Removal

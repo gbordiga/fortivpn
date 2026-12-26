@@ -98,6 +98,8 @@ function errorKey(message) {
     "Invalid gateway address": "error.invalidGateway",
     "Username contains unsupported characters": "error.unsafeUser",
     "Realm contains unsupported characters": "error.unsafeRealm",
+    "Invalid DNS search domains": "error.dnsSearch",
+    "Invalid DNS priority": "error.dnsPriority",
     "Trusted certificate must be a 64-character SHA-256 hex digest": "error.invalidCert",
     "That connection name already exists": "error.exists",
     "That connection does not exist": "error.notFound",

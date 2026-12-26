@@ -270,7 +270,9 @@ def list_forti_profiles():
             [
                 "-t",
                 "-f",
-                "connection.id,connection.uuid,connection.timestamp,vpn.service-type,vpn.data,GENERAL.STATE,GENERAL.IP-IFACE,IP4.ADDRESS,IP6.ADDRESS,IP4.DNS,IP4.DOMAIN,IP4.ROUTE",
+                "connection.id,connection.uuid,connection.timestamp,vpn.service-type,vpn.data,"
+                "ipv4.dns-search,ipv4.dns-priority,GENERAL.STATE,GENERAL.IP-IFACE,"
+                "IP4.ADDRESS,IP6.ADDRESS,IP4.DNS,IP4.DOMAIN,IP4.ROUTE",
                 "connection",
                 "show",
                 "uuid",
@@ -306,6 +308,8 @@ def list_forti_profiles():
             "gateway": gateway,
             "username": username,
             "realm": realm,
+            "dnsSearch": details.get("ipv4.dns-search", ""),
+            "dnsPriority": details.get("ipv4.dns-priority", "0"),
             "trustedCert": trusted_cert,
             "safe": bool(SAFE_NAME.match(name)),
             "active": is_activated,
@@ -444,6 +448,25 @@ def build_vpn_data_string(cleaned):
     return ",".join(pairs)
 
 
+def dns_profile_args(payload):
+    args = []
+    if "dnsSearch" in payload:
+        value = payload["dnsSearch"]
+        if not isinstance(value, str) or len(value) > 4096:
+            return [], "Invalid DNS search domains"
+        domains = re.split(r"[, ]+", value.strip(" ,")) if value.strip(" ,") else []
+        if any(domain != "~." and not HOSTNAME.fullmatch(domain.removeprefix("~").removesuffix("."))
+               for domain in domains):
+            return [], "Invalid DNS search domains"
+        args.extend(["ipv4.dns-search", ",".join(domains)])
+    if "dnsPriority" in payload:
+        value = str(payload["dnsPriority"]).strip() or "0"
+        if not re.fullmatch(r"-?[0-9]{1,10}", value) or not -(2**31) <= int(value) < 2**31:
+            return [], "Invalid DNS priority"
+        args.extend(["ipv4.dns-priority", str(int(value))])
+    return args, ""
+
+
 def find_profile(name):
     state = snapshot()
     for item in state.get("profiles") or []:
@@ -454,6 +477,9 @@ def find_profile(name):
 
 def add_connection(payload):
     cleaned, error = validate_profile(payload)
+    if error:
+        return {"ok": False, "message": error}
+    dns_args, error = dns_profile_args(payload)
     if error:
         return {"ok": False, "message": error}
     existing, state = find_profile(cleaned["name"])
@@ -475,7 +501,7 @@ def add_connection(payload):
         "vpn.data",
         build_vpn_data_string(cleaned),
     ]
-    code, out, err = run_nmcli(args, CMD_TIMEOUT)
+    code, out, err = run_nmcli(args + dns_args, CMD_TIMEOUT)
     if code != 0:
         return {"ok": False, "message": normalize_nmcli_error(err or out, "Could not add the connection")}
     return {"ok": True, "message": "Connection added"}
@@ -483,6 +509,9 @@ def add_connection(payload):
 
 def edit_connection(payload):
     cleaned, error = validate_profile(payload)
+    if error:
+        return {"ok": False, "message": error}
+    dns_args, error = dns_profile_args(payload)
     if error:
         return {"ok": False, "message": error}
     existing, state = find_profile(cleaned["name"])
@@ -500,7 +529,7 @@ def edit_connection(payload):
         "vpn.data",
         build_vpn_data_string(cleaned),
     ]
-    code, out, err = run_nmcli(args, CMD_TIMEOUT)
+    code, out, err = run_nmcli(args + dns_args, CMD_TIMEOUT)
     if code != 0:
         return {"ok": False, "message": normalize_nmcli_error(err or out, "Could not update the connection")}
     return {"ok": True, "message": "Connection updated"}

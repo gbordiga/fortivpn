@@ -214,6 +214,8 @@ class HelperOperationsTest(unittest.TestCase):
                         "connection.id:office\n"
                         "connection.uuid:uuid-1\n"
                         "connection.timestamp:0\n"
+                        "ipv4.dns-search:~office.example.test\n"
+                        "ipv4.dns-priority:200\n"
                         "vpn.service-type:org.freedesktop.NetworkManager.openconnect\n"
                         "vpn.data:protocol = fortinet, forti-auth = password, gateway = vpn.example.test\\:443, user = ada, realm = corp\n"
                         "GENERAL.STATE:activated\n"
@@ -255,6 +257,32 @@ class HelperOperationsTest(unittest.TestCase):
         self.assertEqual(snap["sentBytes"], 1258291)
         self.assertEqual(len(snap["profiles"]), 1)
         self.assertEqual(snap["profiles"][0]["authMode"], "password")
+        self.assertEqual(snap["profiles"][0]["dnsSearch"], "~office.example.test")
+        self.assertEqual(snap["profiles"][0]["dnsPriority"], "200")
+
+    def test_profile_saves_and_clears_split_dns(self):
+        profile = {"name": "office", "gateway": "vpn.example.test:443"}
+        state = {"installed": True, "connected": False}
+        with patch.object(ctl, "find_profile", return_value=(None, state)), patch.object(
+            ctl, "run_nmcli", return_value=(0, "", "")
+        ) as nmcli:
+            result = ctl.add_connection({**profile, "dnsSearch": "~office.example.test example.test", "dnsPriority": "200"})
+            self.assertTrue(result["ok"])
+            self.assertEqual(nmcli.call_args.args[0][-4:], [
+                "ipv4.dns-search", "~office.example.test,example.test", "ipv4.dns-priority", "200",
+            ])
+        with patch.object(ctl, "find_profile", return_value=({"uuid": "uuid-1"}, state)), patch.object(
+            ctl, "run_nmcli", return_value=(0, "", "")
+        ) as nmcli:
+            self.assertTrue(ctl.edit_connection(profile)["ok"])
+            self.assertNotIn("ipv4.dns-search", nmcli.call_args.args[0])
+            self.assertNotIn("ipv4.dns-priority", nmcli.call_args.args[0])
+            self.assertTrue(ctl.edit_connection({**profile, "dnsSearch": "", "dnsPriority": ""})["ok"])
+            self.assertEqual(nmcli.call_args.args[0][-4:], ["ipv4.dns-search", "", "ipv4.dns-priority", "0"])
+            nmcli.reset_mock()
+            self.assertFalse(ctl.edit_connection({**profile, "dnsSearch": "https://vpn.example.test/"})["ok"])
+            self.assertFalse(ctl.edit_connection({**profile, "dnsPriority": "2147483648"})["ok"])
+            nmcli.assert_not_called()
 
     def test_snapshot_ignores_activating_vpn_as_connected(self):
         old_find = ctl.find_binary
