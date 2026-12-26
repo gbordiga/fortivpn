@@ -71,7 +71,6 @@ MAX_SECRETS_BLOB = 8192
 SAML_MAX_CONNECTIONS = 4
 SAML_REQUEST_TIMEOUT = 5
 SAML_MAX_PENDING = 16
-SAML_MAX_CODE_ATTEMPTS = 5
 SAML_BIND_COOKIE = "fortivpn_bind"
 VPN_COOKIE_PREFIX = "SVPNCOOKIE="
 CMD_TIMEOUT = 10
@@ -929,6 +928,7 @@ class SamlCallbackServer(http.server.ThreadingHTTPServer):
         self._lock = threading.Lock()
         self._bindings = set()
         self._pending = {}
+        self._displayed = set()
         self._confirmed = False
 
     def process_request(self, request, client_address):
@@ -963,31 +963,43 @@ class SamlCallbackServer(http.server.ThreadingHTTPServer):
             self._bindings.add(binding)
             return binding
 
-    def callback_code(self, binding, session_id):
+    def callback_number(self, binding, session_id):
         with self._lock:
             if self._confirmed or binding not in self._bindings:
                 return 403, ""
             candidate = (binding, session_id)
-            for code, saved in self._pending.items():
+            for number, saved in self._pending.items():
                 if saved == candidate:
-                    return 200, code
+                    return 200, number
             if len(self._pending) >= SAML_MAX_PENDING:
                 return 429, ""
             while True:
-                code = f"{secrets.randbelow(100_000_000):08d}"
-                if code not in self._pending:
-                    self._pending[code] = candidate
-                    return 200, code
+                number = f"{secrets.randbelow(10_000):04d}"
+                if number not in self._pending:
+                    self._pending[number] = candidate
+                    return 200, number
 
-    def take_session(self, code):
+    def mark_displayed(self, number):
         with self._lock:
-            candidate = self._pending.get(code)
-            if self._confirmed or candidate is None:
+            if number in self._pending:
+                self._displayed.add(number)
+
+    def approval_numbers(self):
+        with self._lock:
+            return [number for number in self._pending if number in self._displayed]
+
+    def take_session(self, number):
+        # The number is a comparison label. Only an explicit panel action on
+        # the helper's private stdin authorizes exchanging the selected session.
+        with self._lock:
+            if self._confirmed or number not in self._displayed:
                 return ""
+            _, session_id = self._pending[number]
             self._confirmed = True
             self._pending.clear()
+            self._displayed.clear()
             self._bindings.clear()
-            return candidate[1]
+            return session_id
 
 
 class SamlCallbackHandler(http.server.BaseHTTPRequestHandler):
@@ -995,7 +1007,10 @@ class SamlCallbackHandler(http.server.BaseHTTPRequestHandler):
         body = (
             '<!doctype html><html lang="en"><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f"<title>FortiVPN</title><h1>FortiVPN</h1>{content}</html>"
+            '<title>FortiVPN</title><style>:root{color-scheme:light dark}'
+            'body{font:1.125rem system-ui;max-width:42rem;margin:20vh auto 0;padding:0 1.5rem}'
+            'strong.comparison{font-size:2.5rem;letter-spacing:.15em}</style>'
+            f"<h1>FortiVPN</h1>{content}</html>"
         ).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1003,7 +1018,7 @@ class SamlCallbackHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
         self.send_header("Content-Length", str(len(body)))
         for name, value in headers:
             self.send_header(name, value)
@@ -1048,17 +1063,19 @@ class SamlCallbackHandler(http.server.BaseHTTPRequestHandler):
             self.send_page(400, "<p>Invalid VPN sign-in callback.</p>")
             return
         binding = cookie[SAML_BIND_COOKIE].value if SAML_BIND_COOKIE in cookie else ""
-        status, code = self.server.callback_code(binding, fields[0][1])
-        if not code:
+        status, number = self.server.callback_number(binding, fields[0][1])
+        if not number:
             self.send_page(status, "<p>Restart Browser SSO in the FortiVPN panel.</p>")
             return
         name = html.escape(self.server.profile_name)
         gateway = html.escape(self.server.gateway)
         self.send_page(
             200,
-            f"<p>Enter this one-time code in the FortiVPN panel to connect to <strong>{name}</strong> "
-            f"({gateway}).</p><p><strong><code>{code}</code></strong></p>",
+            f"<p>To connect to <strong>{name}</strong> ({gateway}), select this number in the FortiVPN panel.</p>"
+            f'<p><strong class="comparison"><code>{number}</code></strong></p>'
+            "<p>If the panel is closed, click FortiVPN in the Omarchy bar to reopen it.</p>",
         )
+        self.server.mark_displayed(number)
 
     def log_message(self, _fmt, *_args):
         pass
@@ -1158,7 +1175,7 @@ def connect_saml_session(existing):
             emit({"event": "browser"})
             login_input = LoginInput()
             session_id = ""
-            attempts = 0
+            approvals = []
             deadline = time.monotonic() + LOGIN_TIMEOUT
             while not session_id:
                 remaining = deadline - time.monotonic()
@@ -1168,6 +1185,10 @@ def connect_saml_session(existing):
                 if browser.poll() not in (None, 0):
                     emit({"event": "done", "ok": False, "message": "Could not open the browser"})
                     return 2
+                available = server.approval_numbers()
+                if available != approvals:
+                    approvals = available
+                    emit({"event": "browserApproval", "numbers": approvals})
                 if not login_input.has_line():
                     ready, _, _ = select.select([login_input.fd], [], [], min(0.2, remaining))
                     if not ready:
@@ -1178,16 +1199,13 @@ def connect_saml_session(existing):
                 if payload.get("cancel"):
                     emit({"event": "done", "ok": False, "message": "Login canceled"})
                     return 2
-                code = payload.get("answer")
-                if isinstance(code, str) and re.fullmatch(r"[0-9]{8}", code.strip()):
-                    session_id = server.take_session(code.strip())
-                if session_id:
-                    break
-                attempts += 1
-                if attempts >= SAML_MAX_CODE_ATTEMPTS:
+                number = payload.get("approveBrowser")
+                if not isinstance(number, str) or number not in approvals:
+                    continue
+                session_id = server.take_session(number)
+                if not session_id:
                     emit({"event": "done", "ok": False, "message": "Browser SSO confirmation failed"})
                     return 2
-                emit({"event": "browser", "retry": True})
         finally:
             server.shutdown()
 

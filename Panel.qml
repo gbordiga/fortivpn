@@ -284,8 +284,8 @@ Panel {
   }
 
   function loginMessage() {
+    if (forti.browserApprovalNumbers.length > 0) return strings.t("login.browserApprove")
     if (forti.loginInfo === "browser") return strings.t("login.browser")
-    if (forti.loginInfo === "browserRetry") return strings.t("login.browserRetry")
     if (forti.loginKind === "password") return strings.t("login.password")
     if (forti.loginKind === "passcode") return strings.t("login.passcode")
     if (forti.loginKind === "username") return strings.t("login.username")
@@ -481,6 +481,9 @@ Panel {
         if (root.opened && forti.loginKind !== "" && root.loadedPanel)
           root.loadedPanel.loginField.forceActiveFocus()
       })
+    }
+    function onBrowserApprovalNumbersChanged() {
+      if (forti.browserApprovalNumbers.length > 0 && !root.opened) root.open()
     }
   }
 
@@ -720,6 +723,10 @@ Panel {
       implicitHeight: column.implicitHeight
       anchors.fill: parent
       blocked: root.formOpen || root.loginActive
+      Keys.onEscapePressed: function(event) {
+        if (forti.browserLogin) forti.cancelLogin()
+        else event.accepted = false
+      }
       onMoveRequested: function(dx, dy) {
         if (root.formOpen || root.loginActive) return
         if (!root.cursorActive) { root.cursorActive = true; return }
@@ -1063,6 +1070,25 @@ Panel {
               Keys.onEscapePressed: forti.cancelLogin()
             }
 
+            Flow {
+              visible: forti.browserApprovalNumbers.length > 0
+              width: parent.width
+              spacing: Style.space(8)
+
+              Repeater {
+                model: forti.browserApprovalNumbers
+                Button {
+                  required property string modelData
+                  text: Model.plainText(modelData, 4)
+                  bordered: true
+                  focusable: true
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  onClicked: forti.approveBrowser(modelData)
+                }
+              }
+            }
+
             Row {
               width: parent.width
               spacing: Style.space(8)
@@ -1078,6 +1104,7 @@ Panel {
 
               Button {
                 text: strings.t("form.cancel")
+                focusable: true
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 onClicked: forti.cancelLogin()

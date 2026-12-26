@@ -39,6 +39,7 @@ Item {
 
   property bool loginActive: false
   property bool browserLogin: false
+  property var browserApprovalNumbers: []
   property string loginInfo: ""
   property string loginKind: ""
   property string loginPrompt: ""
@@ -177,6 +178,7 @@ Item {
     browserLogin = profiles.some(function(profile) {
       return profile && profile.name === name && profile.authMode === "saml"
     })
+    browserApprovalNumbers = []
     loginActive = true
     loginInfo = ""
     loginKind = ""
@@ -197,10 +199,18 @@ Item {
     loginSecret = false
   }
 
+  function approveBrowser(number) {
+    if (!loginProcess.running || !browserApprovalNumbers.includes(number)) return
+    loginProcess.write(JSON.stringify({ approveBrowser: number }) + "\n")
+    browserApprovalNumbers = []
+    loginInfo = ""
+  }
+
   function cancelLogin() {
     settleTimer.stop()
     loginActive = false
     browserLogin = false
+    browserApprovalNumbers = []
     connecting = false
     _desired = -1
     loginInfo = ""
@@ -224,11 +234,13 @@ Item {
     if (!parsed) return
     if (parsed.event === "browser") {
       browserLogin = true
-      loginInfo = parsed.retry === true ? "browserRetry" : "browser"
-      loginPrompt = ""
-      loginSecret = true
-      loginKind = "samlCode"
+      loginInfo = "browser"
       loginActive = true
+    } else if (parsed.event === "browserApproval" && loginInfo === "browser") {
+      const numbers = Array.isArray(parsed.numbers) ? parsed.numbers : []
+      browserApprovalNumbers = numbers.slice(0, 16).filter(function(number) {
+        return typeof number === "string" && /^[0-9]{4}$/.test(number)
+      })
     } else if (parsed.event === "status") {
       loginInfo = ""
     } else if (parsed.event === "prompt") {
@@ -248,6 +260,7 @@ Item {
     loginCancelWatchdog.stop()
     loginActive = false
     browserLogin = false
+    browserApprovalNumbers = []
     loginInfo = ""
     loginKind = ""
     loginPrompt = ""

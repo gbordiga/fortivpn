@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import ssl
@@ -596,19 +597,26 @@ class HelperOperationsTest(unittest.TestCase):
                     self.assertEqual(headers["Cache-Control"], "no-store")
                     self.assertEqual(headers["Referrer-Policy"], "no-referrer")
                     self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
-                    code = re.search(r"<code>([0-9]{8})</code>", body)[1]
+                    number = re.search(r"<code>([0-9]{4})</code>", body)[1]
                     self.assertNotIn("sess-abc-123", body)
+                    ready, _, _ = select.select([proc.stdout], [], [], 3)
+                    self.assertTrue(ready, "callback was not offered in the panel")
+                    events.append(json.loads(proc.stdout.readline()))
+                    self.assertEqual(events[-1], {"event": "browserApproval", "numbers": [number]})
                     _, _, other_body = callback_get(saml_port, "/?id=sess-other", browser_headers)
-                    other_code = re.search(r"<code>([0-9]{8})</code>", other_body)[1]
-                    self.assertNotEqual(other_code, code)
-                    wrong_code = next(candidate for candidate in ("11111111", "22222222", "33333333")
-                                      if candidate not in (code, other_code))
-                    proc.stdin.write(json.dumps({"answer": wrong_code}) + "\n")
+                    other_number = re.search(r"<code>([0-9]{4})</code>", other_body)[1]
+                    self.assertNotEqual(other_number, number)
+                    ready, _, _ = select.select([proc.stdout], [], [], 3)
+                    self.assertTrue(ready, "second callback was not offered in the panel")
+                    events.append(json.loads(proc.stdout.readline()))
+                    self.assertEqual(events[-1], {"event": "browserApproval", "numbers": [number, other_number]})
+                    wrong_number = next(candidate for candidate in ("1111", "2222", "3333")
+                                        if candidate not in (number, other_number))
+                    proc.stdin.write(json.dumps({"approveBrowser": wrong_number}) + "\n")
                     proc.stdin.flush()
-                    retry = json.loads(proc.stdout.readline())
-                    self.assertEqual(retry, {"event": "browser", "retry": True})
-                    events.append(retry)
-                    proc.stdin.write(json.dumps({"answer": code}) + "\n")
+                    ready, _, _ = select.select([proc.stdout], [], [], 0.3)
+                    self.assertFalse(ready, "the connection started without a matching panel approval")
+                    proc.stdin.write(json.dumps({"approveBrowser": number}) + "\n")
                     proc.stdin.flush()
                     for rest in proc.stdout:
                         if rest.strip():
@@ -628,7 +636,6 @@ class HelperOperationsTest(unittest.TestCase):
                 blob = json.dumps(events)
                 self.assertNotIn("saml-secret-xyz", blob)
                 self.assertNotIn("sess-abc-123", blob)
-                self.assertNotIn(code, blob)
             finally:
                 stop_tls.set()
                 srv_sock.close()
@@ -720,12 +727,16 @@ class HelperOperationsTest(unittest.TestCase):
     def test_saml_confirmation_consumes_exactly_one_callback(self):
         with ctl.SamlCallbackServer(0, "https://vpn.example.test:443", "office", "vpn.example.test:443") as server:
             binding = server.bind_browser()
-            status, code = server.callback_code(binding, "sess-office")
+            status, number = server.callback_number(binding, "sess-office")
             self.assertEqual(status, 200)
-            self.assertEqual(server.callback_code(binding, "sess-office"), (200, code))
-            self.assertEqual(server.take_session(code), "sess-office")
-            self.assertEqual(server.take_session(code), "")
-            self.assertEqual(server.callback_code(binding, "sess-other"), (403, ""))
+            self.assertEqual(server.callback_number(binding, "sess-office"), (200, number))
+            self.assertEqual(server.take_session(number), "")
+            self.assertEqual(server.approval_numbers(), [])
+            server.mark_displayed(number)
+            self.assertEqual(server.approval_numbers(), [number])
+            self.assertEqual(server.take_session(number), "sess-office")
+            self.assertEqual(server.take_session(number), "")
+            self.assertEqual(server.callback_number(binding, "sess-other"), (403, ""))
 
     def test_activation_with_full_pipe_handles_transfer_cancel_and_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
