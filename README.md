@@ -10,7 +10,7 @@ Unofficial Omarchy bar widget for Fortinet SSL-VPN backed by NetworkManager (`ne
 - Create, edit, and remove NetworkManager Fortinet SSL-VPN (`openconnect`, `protocol=fortinet`) profiles directly from the panel.
 - Explicit SHA-256 server certificate pinning (`trusted-cert`): inspect a gateway's TLS certificate fingerprint, subject, issuer, and expiry before choosing to pin it.
 - Interactive Password and OTP / 2FA sign-in via `openconnect --protocol=fortinet --authenticate` over a PTY, with clean cancellation (`Cancel`, `Esc`, closing the panel, or toggling the header switch).
-- Passwordless Browser SSO (SAML / Microsoft 365 / Entra ID) login: opens your system browser on `/remote/saml/start?redirect=1`, captures the local `127.0.0.1:8020` redirect, exchanges `SVPNCOOKIE`, and passes it to NetworkManager in memory via `passwd-file /dev/fd/...`.
+- Browser SSO (SAML / Microsoft 365 / Entra ID) opens your system browser for sign-in. Enter the eight-digit code shown on the local FortiVPN page in the Omarchy panel to finish connecting.
 - Full keyboard navigation (`Arrow` keys, `Return`, `Esc`, `Tab` between panels) and `ShellIpc` actions (`open`, `close`, `toggle`, `refresh`, `connectVpn`, `disconnectVpn`, `status`, `addForm`).
 - English and Italian translations (`i18n/en.json`, `i18n/it.json`), live-following Omarchy's language and theme.
 
@@ -41,6 +41,7 @@ omarchy bar put io.github.gbordiga.forti-vpn-panel --section right
 - **Left click**: open or close the panel
 - **Right click**: connect (single profile) or disconnect / cancel active login
 - **Middle click**: refresh VPN status
+- **Browser SSO**: reopen the panel after completing sign-in in your browser. Use **Cancel** or **Esc** in the panel to stop the pending sign-in.
 - **Polling**: checks NetworkManager status every `refreshIntervalSec` seconds (default `15`, minimum `5`), and every `2` seconds while the panel is open or connecting.
 
 ## Removal
@@ -54,7 +55,8 @@ Removing the plugin does not delete your NetworkManager VPN connections.
 ## Security Notes
 
 - This plugin does not require sudo and does not use pkexec or any privilege-elevation wrapper; NetworkManager handles VPN interface and routing privileges via polkit.
-- VPN passwords, OTP codes, and SAML session cookies are passed only over a PTY or in-memory `/dev/fd/...` pipe and are never placed in command-line arguments, disk files, JSON output, or logs.
+- Browser SSO uses a short-lived cookie on `127.0.0.1:8020` to bind the gateway callback to the browser. Confirming the one-time code in the panel selects that specific callback before FortiVPN exchanges it for a VPN session cookie.
+- The helper passes credentials to OpenConnect over a PTY and to NetworkManager over an in-memory pipe. It keeps passwords, OTP codes, SAML session cookies, and browser confirmation codes out of command-line arguments, disk files, JSON output, and logs.
 - Server certificates are never auto-trusted: optional pinning uses the exact 64-character SHA-256 certificate digest after explicit user confirmation, verified against OpenConnect's `pin-sha256` SPKI pin.
 
 ## Maintenance

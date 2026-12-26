@@ -87,6 +87,8 @@ function errorKey(message) {
     "nmcli timed out": "error.nmcliTimeout",
     "Local SAML port 8020 is already in use": "error.samlPortBusy",
     "Browser SSO sign-in did not return a VPN session cookie": "error.samlFailed",
+    "Could not open the browser": "error.browserOpen",
+    "Browser SSO confirmation failed": "error.browserConfirm",
     "Server certificate does not match pinned SHA-256": "error.certMismatch",
     "Server certificate could not be verified": "error.certVerify",
     "Unsafe connection name": "error.unsafeName",

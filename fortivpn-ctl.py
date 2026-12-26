@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import http.client
 import http.server
 import json
 import os
 import pty
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -31,6 +33,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 
 NMCLI = "/usr/bin/nmcli"
@@ -46,7 +49,7 @@ SAFE_USER = re.compile(r"^[A-Za-z0-9._@+-]{0,64}$")
 SAFE_REALM = re.compile(r"^[A-Za-z0-9._ -]{0,64}$")
 SAFE_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 SAFE_ANSWER = re.compile(r"[^\x00-\x08\x0a-\x1f\x7f]{0,128}")
-SAFE_SESSION_ID = re.compile(r"^[\x21-\x7e]{1,512}$")
+SAFE_SESSION_ID = re.compile(r"[\x21-\x7e]{1,512}")
 SAFE_SECRET_LINE = re.compile(r"[ -~]+")
 HOSTNAME = re.compile(
     r"^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
@@ -65,6 +68,11 @@ MAX_CALLBACK_PATH = 2048
 MAX_COOKIE_LEN = 4096
 MAX_GWCERT_LEN = 256
 MAX_SECRETS_BLOB = 8192
+SAML_MAX_CONNECTIONS = 4
+SAML_REQUEST_TIMEOUT = 5
+SAML_MAX_PENDING = 16
+SAML_MAX_CODE_ATTEMPTS = 5
+SAML_BIND_COOKIE = "fortivpn_bind"
 VPN_COOKIE_PREFIX = "SVPNCOOKIE="
 CMD_TIMEOUT = 10
 DISCONNECT_TIMEOUT = 20
@@ -679,24 +687,6 @@ def emit(payload):
     sys.stdout.flush()
 
 
-def stdin_cancel_requested():
-    """Return True if stdin became readable with EOF or a cancel payload."""
-    try:
-        ready, _, _ = select.select([sys.stdin], [], [], 0.2)
-    except (OSError, ValueError):
-        return False
-    if sys.stdin not in ready:
-        return False
-    line = sys.stdin.readline()
-    if not line:
-        return True
-    try:
-        payload = json.loads(line)
-    except json.JSONDecodeError:
-        return True
-    return bool(payload.get("cancel"))
-
-
 class LoginInput:
     """Keep partial UI messages from blocking the login deadlines."""
 
@@ -917,9 +907,161 @@ def classify_openconnect_prompt(text):
     return None
 
 
-class ReusableHTTPServer(http.server.ThreadingHTTPServer):
+def shutdown_socket(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+class SamlCallbackServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = SAML_MAX_CONNECTIONS
+
+    def __init__(self, port, gateway_url, profile_name, gateway):
+        super().__init__(("127.0.0.1", port), SamlCallbackHandler)
+        self.authority = f"127.0.0.1:{self.server_port}"
+        self.gateway_url = gateway_url
+        self.profile_name = profile_name
+        self.gateway = gateway
+        self._slots = threading.BoundedSemaphore(SAML_MAX_CONNECTIONS)
+        self._lock = threading.Lock()
+        self._bindings = set()
+        self._pending = {}
+        self._confirmed = False
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        # A socket timeout alone allows a client to trickle request bytes indefinitely.
+        timer = threading.Timer(SAML_REQUEST_TIMEOUT, shutdown_socket, args=(request,))
+        try:
+            timer.start()
+            super().process_request_thread(request, client_address)
+        finally:
+            timer.cancel()
+            self._slots.release()
+
+    def handle_error(self, _request, _client_address):
+        # Aborted HTTP requests should never log callback data.
+        pass
+
+    def bind_browser(self):
+        with self._lock:
+            if self._confirmed or len(self._bindings) >= SAML_MAX_PENDING:
+                return ""
+            binding = secrets.token_urlsafe(32)
+            self._bindings.add(binding)
+            return binding
+
+    def callback_code(self, binding, session_id):
+        with self._lock:
+            if self._confirmed or binding not in self._bindings:
+                return 403, ""
+            candidate = (binding, session_id)
+            for code, saved in self._pending.items():
+                if saved == candidate:
+                    return 200, code
+            if len(self._pending) >= SAML_MAX_PENDING:
+                return 429, ""
+            while True:
+                code = f"{secrets.randbelow(100_000_000):08d}"
+                if code not in self._pending:
+                    self._pending[code] = candidate
+                    return 200, code
+
+    def take_session(self, code):
+        with self._lock:
+            candidate = self._pending.get(code)
+            if self._confirmed or candidate is None:
+                return ""
+            self._confirmed = True
+            self._pending.clear()
+            self._bindings.clear()
+            return candidate[1]
+
+
+class SamlCallbackHandler(http.server.BaseHTTPRequestHandler):
+    def send_page(self, status_code, content, headers=()):
+        body = (
+            '<!doctype html><html lang="en"><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            f"<title>FortiVPN</title><h1>FortiVPN</h1>{content}</html>"
+        ).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.headers.get_all("Host") != [self.server.authority]:
+            self.send_page(403, "<p>Open Browser SSO from the FortiVPN panel.</p>")
+            return
+        if len(self.path) > MAX_CALLBACK_PATH:
+            self.send_page(414, "<p>Callback URL is too long.</p>")
+            return
+        if self.headers.get("Sec-Fetch-Mode", "navigate") != "navigate" or self.headers.get(
+            "Sec-Fetch-Dest", "document"
+        ) != "document":
+            self.send_page(403, "<p>Open Browser SSO in a browser tab.</p>")
+            return
+        if self.path == "/start":
+            if self.headers.get("Sec-Fetch-Site", "none") not in ("none", "same-origin"):
+                self.send_page(403, "<p>Open Browser SSO from the FortiVPN panel.</p>")
+                return
+            binding = self.server.bind_browser()
+            if not binding:
+                self.send_page(429, "<p>Restart Browser SSO in the FortiVPN panel.</p>")
+                return
+            self.send_page(302, "<p>Continue sign-in at your VPN gateway.</p>", (
+                ("Location", self.server.gateway_url),
+                ("Set-Cookie", f"{SAML_BIND_COOKIE}={binding}; Path=/; HttpOnly; SameSite=Lax; Max-Age={LOGIN_TIMEOUT}"),
+            ))
+            return
+        path, _, query = self.path.partition("?")
+        if path != "/":
+            self.send_page(404, "<p>Page not found.</p>")
+            return
+        try:
+            fields = urllib.parse.parse_qsl(query, strict_parsing=True, max_num_fields=1)
+            cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        except (ValueError, CookieError):
+            fields, cookie = [], {}
+        if len(fields) != 1 or fields[0][0] != "id" or not SAFE_SESSION_ID.fullmatch(fields[0][1]):
+            self.send_page(400, "<p>Invalid VPN sign-in callback.</p>")
+            return
+        binding = cookie[SAML_BIND_COOKIE].value if SAML_BIND_COOKIE in cookie else ""
+        status, code = self.server.callback_code(binding, fields[0][1])
+        if not code:
+            self.send_page(status, "<p>Restart Browser SSO in the FortiVPN panel.</p>")
+            return
+        name = html.escape(self.server.profile_name)
+        gateway = html.escape(self.server.gateway)
+        self.send_page(
+            200,
+            f"<p>Enter this one-time code in the FortiVPN panel to connect to <strong>{name}</strong> "
+            f"({gateway}).</p><p><strong><code>{code}</code></strong></p>",
+        )
+
+    def log_message(self, _fmt, *_args):
+        pass
 
 
 def fetch_saml_cookie(gateway, session_id, trusted_cert=""):
@@ -982,102 +1124,73 @@ def connect_saml_session(existing):
         emit({"event": "done", "ok": False, "message": "Invalid gateway address"})
         return 2
 
-    done_event = threading.Event()
-    captured = {"id": ""}
-
-    class CallbackHandler(http.server.BaseHTTPRequestHandler):
-        def _send_html(self, status_code, body):
-            self.send_response(status_code)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_GET(self):
-            if len(self.path or "") > MAX_CALLBACK_PATH:
-                self._send_html(414, b"<!doctype html><html><body><p>URI too long.</p></body></html>")
-                return
-            parsed = urllib.parse.urlparse(self.path)
-            if parsed.path not in ("", "/"):
-                self._send_html(404, b"<!doctype html><html><body><p>Not found.</p></body></html>")
-                return
-            qs = urllib.parse.parse_qs(parsed.query)
-            sid = (qs.get("id") or [""])[0].strip()
-            if SAFE_SESSION_ID.match(sid):
-                captured["id"] = sid
-                done_event.set()
-                body = (
-                    b"<!doctype html><html><head><meta charset='utf-8'><title>FortiVPN</title></head>"
-                    b"<body style='font-family:sans-serif;padding:2rem;'>"
-                    b"<h3>FortiVPN</h3><p>Sign-in received. You can close this tab.</p></body></html>"
-                )
-                self._send_html(200, body)
-            else:
-                self._send_html(400, b"<!doctype html><html><body><p>Missing session id.</p></body></html>")
-
-        def log_message(self, _fmt, *_args):
-            pass
-
+    xdg_bin = find_binary(XDG_OPEN, "xdg-open")
+    if not xdg_bin:
+        emit({"event": "done", "ok": False, "message": "Could not open the browser"})
+        return 2
+    gateway = f"{host}:{port}"
+    saml_url = f"https://{gateway}/remote/saml/start?redirect=1"
+    realm = str(existing.get("realm") or "").strip()
+    if realm:
+        saml_url += f"&realm={urllib.parse.quote(realm, safe='')}"
     try:
-        server = ReusableHTTPServer(("127.0.0.1", SAML_PORT), CallbackHandler)
+        server = SamlCallbackServer(SAML_PORT, saml_url, existing["name"], gateway)
     except OSError:
         emit({"event": "done", "ok": False, "message": "Local SAML port 8020 is already in use"})
         return 2
 
-    server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
-    server_thread.start()
-
-    def stop(_signum=None, _frame=None):
+    with server:
+        server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        server_thread.start()
         try:
-            server.shutdown()
-            server.server_close()
-        except OSError:
-            pass
-        raise SystemExit(1)
-
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-
-    saml_url = f"https://{host}:{port}/remote/saml/start?redirect=1"
-    realm = str(existing.get("realm") or "").strip()
-    if realm:
-        saml_url += f"&realm={urllib.parse.quote(realm, safe='')}"
-
-    emit({"event": "browser", "message": "Complete sign-in in your browser"})
-    xdg_bin = find_binary(XDG_OPEN, "xdg-open")
-    if xdg_bin:
-        try:
-            subprocess.Popen(
-                [xdg_bin, saml_url],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except OSError:
-            pass
-
-    deadline = time.monotonic() + LOGIN_TIMEOUT
-    try:
-        while not done_event.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                emit({"event": "done", "ok": False, "message": "Login timed out"})
+            try:
+                browser = subprocess.Popen(
+                    [xdg_bin, f"http://{server.authority}/start"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                emit({"event": "done", "ok": False, "message": "Could not open the browser"})
                 return 2
-            if stdin_cancel_requested():
-                emit({"event": "done", "ok": False, "message": "Login canceled"})
-                return 2
-    finally:
-        try:
-            server.shutdown()
-            server.server_close()
-        except OSError:
-            pass
 
-    session_id = captured["id"]
+            emit({"event": "browser"})
+            login_input = LoginInput()
+            session_id = ""
+            attempts = 0
+            deadline = time.monotonic() + LOGIN_TIMEOUT
+            while not session_id:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    emit({"event": "done", "ok": False, "message": "Login timed out"})
+                    return 2
+                if browser.poll() not in (None, 0):
+                    emit({"event": "done", "ok": False, "message": "Could not open the browser"})
+                    return 2
+                if not login_input.has_line():
+                    ready, _, _ = select.select([login_input.fd], [], [], min(0.2, remaining))
+                    if not ready:
+                        continue
+                payload = login_input.read()
+                if not payload:
+                    continue
+                if payload.get("cancel"):
+                    emit({"event": "done", "ok": False, "message": "Login canceled"})
+                    return 2
+                code = payload.get("answer")
+                if isinstance(code, str) and re.fullmatch(r"[0-9]{8}", code.strip()):
+                    session_id = server.take_session(code.strip())
+                if session_id:
+                    break
+                attempts += 1
+                if attempts >= SAML_MAX_CODE_ATTEMPTS:
+                    emit({"event": "done", "ok": False, "message": "Browser SSO confirmation failed"})
+                    return 2
+                emit({"event": "browser", "retry": True})
+        finally:
+            server.shutdown()
+
     emit({"event": "status", "message": "Connecting"})
     try:
         cookie_pair, pin_sha256 = fetch_saml_cookie(
@@ -1095,6 +1208,7 @@ def connect_saml_session(existing):
         cookie_pair,
         pin_sha256,
         scrub_values=(session_id,),
+        login_input=login_input,
     )
 
 

@@ -38,6 +38,7 @@ Item {
   property bool lastErrorSticky: false
 
   property bool loginActive: false
+  property bool browserLogin: false
   property string loginInfo: ""
   property string loginKind: ""
   property string loginPrompt: ""
@@ -173,6 +174,9 @@ Item {
     settleTimer.stop()
     connecting = true
     _desired = -1
+    browserLogin = profiles.some(function(profile) {
+      return profile && profile.name === name && profile.authMode === "saml"
+    })
     loginActive = true
     loginInfo = ""
     loginKind = ""
@@ -186,7 +190,7 @@ Item {
   }
 
   function answerLogin(value) {
-    if (!loginProcess.running) return
+    if (!loginProcess.running || loginKind === "") return
     loginProcess.write(JSON.stringify({ answer: String(value || "") }) + "\n")
     loginKind = ""
     loginPrompt = ""
@@ -196,6 +200,7 @@ Item {
   function cancelLogin() {
     settleTimer.stop()
     loginActive = false
+    browserLogin = false
     connecting = false
     _desired = -1
     loginInfo = ""
@@ -218,13 +223,14 @@ Item {
     try { parsed = JSON.parse(String(line || "")) } catch (error) { parsed = null }
     if (!parsed) return
     if (parsed.event === "browser") {
-      loginInfo = "browser"
-      loginKind = ""
+      browserLogin = true
+      loginInfo = parsed.retry === true ? "browserRetry" : "browser"
       loginPrompt = ""
-      loginSecret = false
+      loginSecret = true
+      loginKind = "samlCode"
       loginActive = true
     } else if (parsed.event === "status") {
-      if (loginInfo === "browser") loginInfo = ""
+      loginInfo = ""
     } else if (parsed.event === "prompt") {
       loginInfo = ""
       loginKind = String(parsed.kind || "")
@@ -241,6 +247,7 @@ Item {
     _loginSettled = true
     loginCancelWatchdog.stop()
     loginActive = false
+    browserLogin = false
     loginInfo = ""
     loginKind = ""
     loginPrompt = ""

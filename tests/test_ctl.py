@@ -1,3 +1,4 @@
+import http.client
 import importlib.util
 import json
 import os
@@ -10,8 +11,9 @@ import tempfile
 import threading
 import time
 import unittest
-import urllib.request
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = importlib.util.spec_from_file_location("fortivpn_ctl", ROOT / "fortivpn-ctl.py")
@@ -23,6 +25,13 @@ def find_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def callback_get(port, path, headers=None):
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=3)) as conn:
+        conn.request("GET", path, headers=headers or {})
+        with conn.getresponse() as response:
+            return response.status, response.headers, response.read().decode("utf-8")
 
 
 def make_self_signed_cert(tmp_dir: Path):
@@ -487,6 +496,12 @@ class HelperOperationsTest(unittest.TestCase):
                                         b"Set-Cookie: SVPNCOOKIE=saml-secret-xyz; path=/; secure; httponly\r\n"
                                         b"Content-Length: 2\r\n\r\nOK"
                                     )
+                                elif "/remote/saml/auth_id?id=sess-large" in req:
+                                    tls_conn.sendall(
+                                        b"HTTP/1.1 200 OK\r\nSet-Cookie: SVPNCOOKIE="
+                                        + b"x" * (ctl.MAX_COOKIE_LEN + 1)
+                                        + b"; path=/\r\nContent-Length: 0\r\n\r\n"
+                                    )
                     except OSError:
                         pass
 
@@ -511,6 +526,8 @@ class HelperOperationsTest(unittest.TestCase):
                 cookie_pair, pin = ctl.fetch_saml_cookie(f"127.0.0.1:{tls_port}", "sess-abc-123", expected_sha)
                 self.assertEqual(cookie_pair, "SVPNCOOKIE=saml-secret-xyz")
                 self.assertTrue(pin.startswith("pin-sha256:"), pin)
+                with self.assertRaisesRegex(ValueError, "did not return a VPN session cookie"):
+                    ctl.fetch_saml_cookie(f"127.0.0.1:{tls_port}", "sess-large", expected_sha)
 
                 # 5. Full connect_saml_session end-to-end with loopback callback + nmcli mock
                 fake_nmcli = Path(tmp) / "nmcli"
@@ -527,7 +544,11 @@ class HelperOperationsTest(unittest.TestCase):
                 )
                 fake_nmcli.chmod(0o755)
                 fake_xdg = Path(tmp) / "xdg-open"
-                fake_xdg.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                fake_xdg.write_text(
+                    "#!/usr/bin/env python3\nimport sys\n"
+                    f"sys.exit(sys.argv[1:] != ['http://127.0.0.1:{saml_port}/start'])\n",
+                    encoding="utf-8",
+                )
                 fake_xdg.chmod(0o755)
                 source = (
                     (ROOT / "fortivpn-ctl.py")
@@ -555,16 +576,40 @@ class HelperOperationsTest(unittest.TestCase):
                     ev = json.loads(line)
                     events.append(ev)
                     self.assertEqual(ev["event"], "browser")
-                    # Check 404 on unexpected path & security headers
-                    with self.assertRaises(urllib.error.HTTPError) as ctx404:
-                        urllib.request.urlopen(f"http://127.0.0.1:{saml_port}/other", timeout=3)
-                    self.assertEqual(ctx404.exception.code, 404)
-                    ctx404.exception.close()
-                    # Deliver valid SAML callback
-                    with urllib.request.urlopen(f"http://127.0.0.1:{saml_port}/?id=sess-abc-123", timeout=3) as resp:
-                        self.assertEqual(resp.status, 200)
-                        self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
-                        self.assertIn("default-src 'none'", resp.headers.get("Content-Security-Policy", ""))
+                    self.assertEqual(callback_get(saml_port, "/other")[0], 404)
+                    callback = "/?id=sess-abc-123"
+                    self.assertEqual(callback_get(saml_port, callback)[0], 403)
+                    self.assertEqual(callback_get(saml_port, "/start", {"Host": "vpn.example.test"})[0], 403)
+                    status, headers, _ = callback_get(saml_port, "/start")
+                    self.assertEqual(status, 302)
+                    self.assertEqual(headers["Location"], f"https://127.0.0.1:{tls_port}/remote/saml/start?redirect=1")
+                    self.assertIn("HttpOnly; SameSite=Lax", headers["Set-Cookie"])
+                    browser_headers = {
+                        "Cookie": headers["Set-Cookie"].split(";", 1)[0],
+                        "Sec-Fetch-Mode": "navigate",
+                        "Sec-Fetch-Dest": "document",
+                        "Sec-Fetch-Site": "cross-site",
+                    }
+                    self.assertEqual(callback_get(saml_port, callback + "&id=sess-other", browser_headers)[0], 400)
+                    status, headers, body = callback_get(saml_port, callback, browser_headers)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(headers["Cache-Control"], "no-store")
+                    self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+                    self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+                    code = re.search(r"<code>([0-9]{8})</code>", body)[1]
+                    self.assertNotIn("sess-abc-123", body)
+                    _, _, other_body = callback_get(saml_port, "/?id=sess-other", browser_headers)
+                    other_code = re.search(r"<code>([0-9]{8})</code>", other_body)[1]
+                    self.assertNotEqual(other_code, code)
+                    wrong_code = next(candidate for candidate in ("11111111", "22222222", "33333333")
+                                      if candidate not in (code, other_code))
+                    proc.stdin.write(json.dumps({"answer": wrong_code}) + "\n")
+                    proc.stdin.flush()
+                    retry = json.loads(proc.stdout.readline())
+                    self.assertEqual(retry, {"event": "browser", "retry": True})
+                    events.append(retry)
+                    proc.stdin.write(json.dumps({"answer": code}) + "\n")
+                    proc.stdin.flush()
                     for rest in proc.stdout:
                         if rest.strip():
                             events.append(json.loads(rest))
@@ -583,6 +628,7 @@ class HelperOperationsTest(unittest.TestCase):
                 blob = json.dumps(events)
                 self.assertNotIn("saml-secret-xyz", blob)
                 self.assertNotIn("sess-abc-123", blob)
+                self.assertNotIn(code, blob)
             finally:
                 stop_tls.set()
                 srv_sock.close()
@@ -649,6 +695,38 @@ class HelperOperationsTest(unittest.TestCase):
             ctl.find_binary = old_find
         self.assertEqual(rc, 2)
         self.assertEqual(emitted[-1], {"event": "done", "ok": False, "message": "Login failed"})
+
+    def test_saml_callback_connection_limit_and_deadline(self):
+        with patch.object(ctl, "SAML_REQUEST_TIMEOUT", 0.6):
+            with ctl.SamlCallbackServer(0, "https://vpn.example.test:443", "office", "vpn.example.test:443") as server:
+                # Drive accepts synchronously so the test knows exactly when slots are occupied.
+                server.timeout = 1
+                connections = []
+                try:
+                    for _ in range(ctl.SAML_MAX_CONNECTIONS):
+                        conn = socket.create_connection(server.server_address, timeout=2)
+                        connections.append(conn)
+                        conn.sendall(b"GET /start HTTP/1.1\r\n")
+                        server.handle_request()
+                    with socket.create_connection(server.server_address, timeout=2) as extra:
+                        server.handle_request()
+                        self.assertEqual(extra.recv(1), b"")
+                    for conn in connections:
+                        self.assertEqual(conn.recv(1), b"")
+                finally:
+                    for conn in connections:
+                        conn.close()
+
+    def test_saml_confirmation_consumes_exactly_one_callback(self):
+        with ctl.SamlCallbackServer(0, "https://vpn.example.test:443", "office", "vpn.example.test:443") as server:
+            binding = server.bind_browser()
+            status, code = server.callback_code(binding, "sess-office")
+            self.assertEqual(status, 200)
+            self.assertEqual(server.callback_code(binding, "sess-office"), (200, code))
+            self.assertEqual(server.take_session(code), "sess-office")
+            self.assertEqual(server.take_session(code), "")
+            self.assertEqual(server.callback_code(binding, "sess-other"), (403, ""))
+
     def test_activation_with_full_pipe_handles_transfer_cancel_and_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_nmcli = Path(tmp) / "nmcli"

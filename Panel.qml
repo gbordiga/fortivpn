@@ -285,6 +285,7 @@ Panel {
 
   function loginMessage() {
     if (forti.loginInfo === "browser") return strings.t("login.browser")
+    if (forti.loginInfo === "browserRetry") return strings.t("login.browserRetry")
     if (forti.loginKind === "password") return strings.t("login.password")
     if (forti.loginKind === "passcode") return strings.t("login.passcode")
     if (forti.loginKind === "username") return strings.t("login.username")
@@ -421,11 +422,15 @@ Panel {
     if (!forti.connecting && !forti.loginActive) forti.clearActionError()
     forti.panelOpen = true
     forti.refresh()
-    Qt.callLater(function() { if (loadedPanel) loadedPanel.forceActiveFocus() })
+    Qt.callLater(function() {
+      if (!loadedPanel) return
+      if (forti.loginKind !== "") loadedPanel.loginField.forceActiveFocus()
+      else loadedPanel.forceActiveFocus()
+    })
   } else {
     forti.panelOpen = false
     if (forti.saving) forti.cancelSave()
-    if (forti.loginActive || forti.connecting) forti.cancelLogin()
+    if ((forti.loginActive || forti.connecting) && !forti.browserLogin) forti.cancelLogin()
     forti.cancelProbe()
     formOpen = false
     detailsOpen = false
@@ -467,13 +472,15 @@ Panel {
       if (forti.loginActive && !root.opened) root.open()
       if (forti.loginActive) {
         root.formOpen = false
-        Qt.callLater(function() {
-          if (root.loadedPanel && root.loadedPanel.loginField)
-            root.loadedPanel.loginField.forceActiveFocus()
-        })
       } else {
         root.loginAnswer = ""
       }
+    }
+    function onLoginKindChanged() {
+      Qt.callLater(function() {
+        if (root.opened && forti.loginKind !== "" && root.loadedPanel)
+          root.loadedPanel.loginField.forceActiveFocus()
+      })
     }
   }
 
