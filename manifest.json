@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.gbordiga.forti-vpn-panel",
   "name": "forti-vpn-panel",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "gbordiga",
   "license": "MIT",
   "description": "Unofficial Omarchy bar widget for Fortinet SSL-VPN via NetworkManager (networkmanager-openconnect): Password/OTP, Browser SSO (SAML / M365), and SHA-256 certificate pinning.",
