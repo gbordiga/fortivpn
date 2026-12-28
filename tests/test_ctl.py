@@ -887,6 +887,17 @@ class TranslationAndQmlSafetyTest(unittest.TestCase):
         self.assertIn("does not require sudo", readme)
         self.assertIn("does not use pkexec", readme)
 
+    def test_missing_backend_copy_and_error_suppression(self):
+        panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
+        service = (ROOT / "Service.qml").read_text(encoding="utf-8")
+        self.assertIn('strings.t("action.copy")', panel)
+        self.assertIn('strings.t("action.copied")', panel)
+        self.assertIn('strings.t("error.copy")', panel)
+        self.assertIn("onClicked: forti.copyText(root.missingInstallCommand)", panel)
+        self.assertIn('copyProcess.command = ["wl-copy"]', service)
+        self.assertIn("signal copied(bool ok)", service)
+        self.assertIn("!(root.missingBackendVisible && root.isMissingDependencyError)", panel)
+
     def test_model_js_markup_neutralization(self):
         node = shutil.which("node")
         if not node:

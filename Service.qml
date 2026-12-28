@@ -64,9 +64,11 @@ Item {
   property string _probePayload: ""
   property bool _saveSettled: false
   property bool _loginSettled: false
+  property string _copyPayload: ""
 
   signal saveFinished(bool ok, string kind)
   signal probeFinished(bool ok)
+  signal copied(bool ok)
 
   function setting(name, fallback) {
     var value = settings ? settings[name] : undefined
@@ -357,6 +359,16 @@ Item {
     saving = false
   }
 
+  function copyText(value) {
+    var text = String(value || "")
+    if (text === "" || copyProcess.running) return false
+    _copyPayload = text
+    copyProcess.stdinEnabled = true
+    copyProcess.command = ["wl-copy"]
+    copyProcess.running = true
+    return true
+  }
+
   function probeCert(gatewayValue) {
     if (probeProcess.running) return
     clearProbe()
@@ -574,6 +586,21 @@ Item {
       if (root.loginActive || root.connecting) {
         root.finishLogin({ ok: exitCode === 0 && root.connected, message: exitCode === 0 ? "Connected" : "Login failed" })
       }
+    }
+  }
+
+  Process {
+    id: copyProcess
+    running: false
+    command: []
+    stdinEnabled: true
+    onStarted: {
+      write(root._copyPayload)
+      stdinEnabled = false
+    }
+    onExited: function(exitCode) {
+      root._copyPayload = ""
+      root.copied(exitCode === 0)
     }
   }
 }

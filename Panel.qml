@@ -40,6 +40,7 @@ Panel {
   property string formTrustedCert: ""
   property bool deleteArmed: false
   property string loginAnswer: ""
+  property bool installCopied: false
 
   readonly property bool installed: preview ? true : forti.installed
   readonly property bool active: preview ? previewActive : forti.active
@@ -118,6 +119,12 @@ Panel {
     if (!forti.nmcliInstalled) pkgs.push("networkmanager")
     if (!forti.openconnectInstalled) pkgs.push("networkmanager-openconnect")
     return pkgs.length > 0 ? ("yay -S --needed " + pkgs.join(" ")) : ""
+  }
+
+  readonly property bool missingBackendVisible: !root.installed && !root.preview && forti.statusReady && forti.statusOk && !root.loginActive
+  readonly property bool isMissingDependencyError: {
+    var key = Model.errorKey(preview ? "" : forti.lastError)
+    return key === "error.noNmcli" || key === "error.noOpenconnect"
   }
 
   readonly property bool probedCertMatchesInput: {
@@ -429,6 +436,8 @@ Panel {
     actionFocus = "edit"
     detailsOpen = false
     deleteArmed = false
+    installCopied = false
+    copyFeedbackTimer.stop()
     if (panelFlick) panelFlick.contentY = 0
     if (!forti.connecting && !forti.loginActive) forti.clearActionError()
     forti.panelOpen = true
@@ -445,6 +454,8 @@ Panel {
     forti.cancelProbe()
     formOpen = false
     detailsOpen = false
+    installCopied = false
+    copyFeedbackTimer.stop()
   }
 
   onProfileIndexChanged: {
@@ -458,9 +469,28 @@ Panel {
     panelOpen: root.opened
   }
 
+  Timer {
+    id: copyFeedbackTimer
+    interval: 2000
+    repeat: false
+    onTriggered: root.installCopied = false
+  }
+
   Connections {
     target: forti
+    function onCopied(ok) {
+      if (ok) {
+        root.installCopied = true
+        copyFeedbackTimer.restart()
+      } else {
+        root.installCopied = false
+        copyFeedbackTimer.stop()
+        forti.showActionError(strings.t("error.copy"))
+      }
+    }
     function onInstalledChanged() {
+      root.installCopied = false
+      copyFeedbackTimer.stop()
       if (!forti.installed && !root.preview) {
         root.formOpen = false
         root.detailsOpen = false
@@ -840,7 +870,7 @@ Panel {
 
           BorderSurface {
             id: formError
-            visible: root.translatedError !== ""
+            visible: root.translatedError !== "" && !(root.missingBackendVisible && root.isMissingDependencyError)
             width: parent.width
             radius: Style.cornerRadius
             color: Style.normalFillFor(root.urgent)
@@ -894,7 +924,7 @@ Panel {
           }
 
           Column {
-            visible: !root.installed && !root.preview && forti.statusReady && forti.statusOk && !root.loginActive
+            visible: root.missingBackendVisible
             width: parent.width
             spacing: Style.space(8)
 
@@ -926,21 +956,33 @@ Panel {
               radius: Style.cornerRadius
               color: Style.normalFillFor(root.foreground)
               borderSpec: Border.flat(root.foreground, Style.normalBorderWidth)
-              implicitHeight: missingCmdText.implicitHeight + Style.space(14)
+              implicitHeight: Math.max(missingCmdText.implicitHeight, copyCommandButton.implicitHeight) + Style.space(12)
 
               Text {
                 id: missingCmdText
                 anchors.left: parent.left
-                anchors.right: parent.right
+                anchors.right: copyCommandButton.left
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.leftMargin: Style.space(10)
-                anchors.rightMargin: Style.space(10)
+                anchors.rightMargin: Style.space(6)
                 textFormat: Text.PlainText
                 text: root.missingInstallCommand
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: root.styleFont.caption
                 wrapMode: Text.WrapAnywhere
+              }
+
+              PanelActionButton {
+                id: copyCommandButton
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(6)
+                anchors.verticalCenter: parent.verticalCenter
+                iconText: root.installCopied ? "󰄬" : "󰆏"
+                tooltipText: Model.plainText(root.installCopied ? strings.t("action.copied") : strings.t("action.copy"), 80)
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                onClicked: forti.copyText(root.missingInstallCommand)
               }
             }
 
